@@ -72,6 +72,29 @@ const GAUSSIAN_BLUR_RADIUS_DECIMALS: u32 = 1;
 
 const HDR_TONING: &str = "image.adjustments.hdrToning";
 
+/// The decimals some fields show instead of their kind's default.
+fn display_decimals(command: &str, mut p: Param) -> Param {
+    // Global Light's Altitude takes whole degrees, as its Angle does (#14980).
+    if command == "layer.layerStyle.globalLight" && p.key == "altitude" {
+        p = p.decimals(0);
+    }
+    // Gaussian Blur takes tenths of a pixel (its command runs 0.1 to 1000), not whole pixels (#21811).
+    if command == "filter.blur.gaussianBlur" && p.key == "radius" {
+        p = p.decimals(GAUSSIAN_BLUR_RADIUS_DECIMALS);
+    }
+    if command == "image.rotation.arbitrary" && p.key == "angle" {
+        p = p.decimals(ARBITRARY_ANGLE_DECIMALS);
+    }
+    if command == "image.adjustments.hdrToning" {
+        p = match p.key.as_str() {
+            "radius" => p.truncated_range_display(0),
+            "strength" => p.truncated_range_display(2),
+            _ => p,
+        };
+    }
+    p
+}
+
 /// Parameter keys measured in pixels (scaled for proxy previews).
 fn is_pixel_param(key: &str) -> bool {
     matches!(
@@ -569,24 +592,7 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
             if document_derived(command, &p.key) || (command == "edit.assignProfile" && p.key == "profile" && assign_profile_measured(app)) {
                 p = p.not_remembered();
             }
-            // Global Light's Altitude takes whole degrees, as its Angle does (#14980).
-            if command == "layer.layerStyle.globalLight" && p.key == "altitude" {
-                p = p.decimals(0);
-            }
-            // Gaussian Blur takes tenths of a pixel (its command runs 0.1 to 1000), not whole pixels (#21811).
-            if command == "filter.blur.gaussianBlur" && p.key == "radius" {
-                p = p.decimals(GAUSSIAN_BLUR_RADIUS_DECIMALS);
-            }
-            if command == "image.rotation.arbitrary" && p.key == "angle" {
-                p = p.decimals(ARBITRARY_ANGLE_DECIMALS);
-            }
-            if command == "image.adjustments.hdrToning" {
-                p = match p.key.as_str() {
-                    "radius" => p.truncated_range_display(0),
-                    "strength" => p.truncated_range_display(2),
-                    _ => p,
-                };
-            }
+            p = display_decimals(command, p);
             if p.key == "seed" && matches!(p.kind, ParamKind::Int { .. }) {
                 p = p.randomize();
             }
