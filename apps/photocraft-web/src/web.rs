@@ -66,16 +66,27 @@ pub fn start() {
         let q = query();
         let force_cpu = q.contains("cpu");
         let show_perf_hud = q.trim_start_matches('?').split('&').any(|kv| kv == "perf" || kv == "perf=1");
+        let spen_eraser = query_param(&q, "spen").is_some_and(|v| v.eq_ignore_ascii_case("eraser"));
+        let initial_lock = crate::viewport_lock::ViewportLock::from_query(&q);
         let ipad = is_ipad_like();
+        let android = is_android();
         // `?free-mb=N`: the memory gates and the low-memory warning see only N MiB (diagnostics).
         if let Some(mb) = crate::diagnostics::free_mb(&q) {
             photocraft_raster::headroom::simulate_available(Some(crate::diagnostics::free_bytes(mb)));
         }
-        // `?ceiling-mb=N`: cap the wasm32 memory ceiling (useful on iPadOS where Safari kills tabs
-        // before the 4 GiB architectural limit). Default to 2200 MiB on iPad Pro 2020 (6 GB RAM)
-        // unless overridden by `?ceiling-mb=` or `?free-mb=`.
+        // `?ceiling-mb=N`: cap the wasm32 memory ceiling per device profile:
+        // - iPad Pro 2020 (6 GB RAM, Safari JetSam): 2200 MiB
+        // - Galaxy Tab S8 / Android Tablet (8 GB+ RAM, Chrome): 3000 MiB (or 2600 MiB on <8 GB)
         let ceiling_mb = query_param(&q, "ceiling-mb").and_then(|s| s.parse::<u64>().ok()).or_else(|| {
-            (crate::diagnostics::free_mb(&q).is_none() && ipad).then_some(2200)
+            if crate::diagnostics::free_mb(&q).is_some() {
+                None
+            } else if ipad {
+                Some(2200)
+            } else if android {
+                Some(if device_memory_gb().is_some_and(|gb| gb >= 8.0) { 3000 } else { 2600 })
+            } else {
+                None
+            }
         });
         if let Some(mb) = ceiling_mb {
             photocraft_raster::headroom::set_ceiling(Some(crate::diagnostics::free_bytes(mb)));
@@ -140,18 +151,20 @@ pub fn start() {
                             None,
                         );
                     }
-                    listen_pen(&pen_target, app.stylus.feed.clone());
+                    listen_pen(&pen_target, app.stylus.feed.clone(), spen_eraser);
+                    listen_contextmenu(&pen_target);
                     listen_magic_keyboard();
+                    listen_fullscreen_keyboard_lock();
                     if let Some(scale) = ui_scale {
                         cc.egui_ctx.set_zoom_factor(scale);
                     }
-                    if ipad {
+                    if ipad || android {
                         app.session.prefs.edit(|p| {
                             p.enhanced_controls.rotate_view_with_trackpad = true;
                         });
                     }
                     app.set_theme(&cc.egui_ctx, AppTheme::pro());
-                    // Smooth UI transitions (menus, hover, sliders) on iPadOS 60/120 Hz displays.
+                    // Smooth UI transitions (menus, hover, sliders) on iPadOS & Android 60/120 Hz displays.
                     cc.egui_ctx.all_styles_mut(|s| {
                         s.animation_time = 0.14;
                     });
@@ -163,6 +176,9 @@ pub fn start() {
                     }
                     let unsaved = Arc::new(AtomicBool::new(false));
                     guard_unload(unsaved.clone());
+                    if android {
+                        guard_android_back(unsaved.clone());
+                    }
                     Ok(Box::new(WebShell {
                         pasted,
                         app,
@@ -181,6 +197,7 @@ pub fn start() {
                         show_perf_hud,
                         last_frame_ms: 0.0,
                         smoothed_fps: 0.0,
+                        viewport_lock: initial_lock,
                     }))
                 }),
             )
@@ -238,7 +255,7 @@ fn listen_for_search(canvas: &web_sys::HtmlCanvasElement, bindings: Rc<Cell<Find
 /// Uses passive listeners on high-frequency `pointermove` events so Safari's compositor never
 /// stalls waiting for synchronous JS/WASM on every pointer move; capture + non-passive is limited
 /// to `pointerdown` and `touchstart`/`touchmove` solely for active palm rejection.
-fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::stylus::StylusFeed) {
+fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::stylus::StylusFeed, spen_eraser: bool) {
     use photocraft_ui_egui::stylus::PenSample;
     use wasm_bindgen::closure::Closure;
     let rotation_state = Rc::new(Cell::new(crate::pen_rotation::RotationTracker::default()));
@@ -260,7 +277,7 @@ fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::sty
             let ty = e.type_();
             let ptype = e.pointer_type();
             if ptype == "touch" {
-                // Palm rejection: drop resting-palm touch start while Apple Pencil is active.
+                // Palm rejection: drop resting-palm touch start while Apple Pencil / S Pen is active.
                 if pen_active.get() {
                     if is_capture {
                         e.stop_immediate_propagation();
@@ -293,7 +310,12 @@ fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::sty
                 canvas.focus().ok();
                 return;
             }
+            // Keep S Pen Air View hover alive without clearing the pen cursor when buttons == 0.
+            let hovering = ty == "pointermove" && e.buttons() == 0;
             let pen = e.buttons() != 0 && ty != "pointercancel" && ty != "pointerleave";
+            if hovering {
+                return;
+            }
             // The spec requires unsupported twist to be zero. Only a valid nonzero report
             // establishes the current pointer; retain later zero readings until it leaves/ends.
             let rotation = e.twist() as f32;
@@ -305,8 +327,9 @@ fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::sty
                 None
             };
             rotation_state.set(tracker);
-            // W3C Pointer Events: `buttons` bit 5 (32) is the pen's eraser.
-            let eraser = e.buttons() & 32 != 0;
+            // W3C Pointer Events: `buttons` bit 5 (32) is eraser; on Android S Pen `?spen=eraser`
+            // also maps the side barrel button (`buttons` bit 1 = 2) to the Eraser tool.
+            let eraser = (e.buttons() & 32 != 0) || (spen_eraser && (e.buttons() & 2 != 0));
             feed.set(pen.then(|| PenSample {
                 rotation_available,
                 pressure: e.pressure(),
@@ -322,8 +345,7 @@ fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::sty
         }
     }
 
-    // Drop paired DOM touch events from a resting palm while Apple Pencil is down so Safari never
-    // fires twin touch/scroll events during a stroke.
+    // Drop paired DOM touch events from a resting palm while S Pen / Apple Pencil is down.
     for kind in ["touchstart", "touchmove"] {
         let pen_active = pen_active.clone();
         let cb = Closure::<dyn FnMut(web_sys::TouchEvent)>::new(move |e: web_sys::TouchEvent| {
@@ -340,9 +362,20 @@ fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::sty
     }
 }
 
-/// Prevents Safari from hijacking Magic Keyboard Cmd/Ctrl chords (such as `Cmd+Z` Undo Close Tab,
-/// `Cmd+=`/`Cmd+-` page zoom, `Cmd+S`, `Cmd+O`) when focus is on the canvas or eframe's hidden
-/// text input right after it.
+/// Suppresses the browser's native context menu on the canvas so S Pen barrel button & Book
+/// Cover / Magic Keyboard right-clicks reach PhotoCraft's own context menus.
+fn listen_contextmenu(target: &web_sys::HtmlCanvasElement) {
+    use wasm_bindgen::closure::Closure;
+    let cb = Closure::<dyn FnMut(web_sys::Event)>::new(|e: web_sys::Event| {
+        e.prevent_default();
+    });
+    if target.add_event_listener_with_callback("contextmenu", cb.as_ref().unchecked_ref()).is_ok() {
+        cb.forget();
+    }
+}
+
+/// Prevents Safari / Chrome Android from hijacking Magic Keyboard / Book Cover Keyboard Cmd/Ctrl
+/// chords (`Cmd/Ctrl+Z`, `=`, `-`, `0`, `S`, `O`, …; plus `Ctrl+T/W/N/R` in fullscreen).
 fn listen_magic_keyboard() {
     use wasm_bindgen::closure::Closure;
     let Some(window) = web_sys::window() else { return };
@@ -366,17 +399,75 @@ fn listen_magic_keyboard() {
             mac_cmd: e.meta_key(),
             command: e.ctrl_key() || e.meta_key(),
         };
-        if crate::web_keys::should_prevent_browser_chord(
-            &e.key(),
-            &e.code(),
-            mods,
-            e.get_modifier_state("AltGraph"),
-            e.is_composing(),
-        ) {
+        let key = e.key();
+        let code = e.code();
+        let alt_graph = e.get_modifier_state("AltGraph");
+        let composing = e.is_composing();
+        let fullscreen = web_sys::window().and_then(|w| w.document()).and_then(|d| d.fullscreen_element()).is_some();
+        if crate::web_keys::should_prevent_browser_chord(&key, &code, mods, alt_graph, composing)
+            || (fullscreen && crate::web_keys::should_prevent_fullscreen_chord(&key, &code, mods, alt_graph, composing))
+        {
             e.prevent_default();
         }
     });
     if window.add_event_listener_with_callback_and_bool("keydown", cb.as_ref().unchecked_ref(), true).is_ok() {
+        cb.forget();
+    }
+}
+
+/// On Chromium / Android Chrome (Galaxy Tab S8), requests Keyboard Lock whenever the page enters
+/// fullscreen so `Ctrl+T` (Free Transform), `Ctrl+W`, `Ctrl+N`, `Ctrl+R` reach PhotoCraft.
+fn listen_fullscreen_keyboard_lock() {
+    use wasm_bindgen::closure::Closure;
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    let doc_cb = document.clone();
+    let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+        let Some(nav) = web_sys::window().map(|w| w.navigator()) else { return };
+        let Ok(kb) = js_sys::Reflect::get(&nav, &"keyboard".into()) else { return };
+        if !kb.is_object() {
+            return;
+        }
+        if doc_cb.fullscreen_element().is_some() {
+            if let Ok(lock_fn) = js_sys::Reflect::get(&kb, &"lock".into())
+                && let Ok(func) = lock_fn.dyn_into::<js_sys::Function>()
+            {
+                let keys = js_sys::Array::new();
+                for k in ["KeyT", "KeyW", "KeyN", "KeyR", "KeyS", "KeyO", "KeyZ", "Equal", "Minus", "Digit0", "Escape"] {
+                    keys.push(&k.into());
+                }
+                let _ = func.call1(&kb, &keys);
+            }
+        } else if let Ok(unlock_fn) = js_sys::Reflect::get(&kb, &"unlock".into())
+            && let Ok(func) = unlock_fn.dyn_into::<js_sys::Function>()
+        {
+            let _ = func.call0(&kb);
+        }
+    });
+    if document.add_event_listener_with_callback("fullscreenchange", cb.as_ref().unchecked_ref()).is_ok() {
+        cb.forget();
+    }
+}
+
+/// Prevents accidental Android edge-swipe Back navigation from closing the app while unsaved work
+/// is open.
+fn guard_android_back(unsaved: Arc<AtomicBool>) {
+    use wasm_bindgen::closure::Closure;
+    let Some(window) = web_sys::window() else { return };
+    if let Ok(history) = window.history() {
+        let _ = history.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", None);
+    }
+    let win_cb = window.clone();
+    let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+        if STOPPED.load(Ordering::Relaxed) {
+            return;
+        }
+        if unsaved.load(Ordering::Relaxed)
+            && let Ok(history) = win_cb.history()
+        {
+            let _ = history.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", None);
+        }
+    });
+    if window.add_event_listener_with_callback("popstate", cb.as_ref().unchecked_ref()).is_ok() {
         cb.forget();
     }
 }
@@ -516,6 +607,15 @@ fn is_ipad_like() -> bool {
     platform == "MacIntel" && nav.max_touch_points() > 1
 }
 
+fn is_android() -> bool {
+    web_sys::window().map(|w| w.navigator()).and_then(|n| n.user_agent().ok()).is_some_and(|ua| ua.contains("Android"))
+}
+
+fn device_memory_gb() -> Option<f64> {
+    let nav = web_sys::window()?.navigator();
+    js_sys::Reflect::get(&nav, &"deviceMemory".into()).ok()?.as_f64()
+}
+
 /// Reads the served font manifest, if the host has one, and lists its families in the font menus.
 fn load_font_manifest(served: Served, ctx: egui::Context) {
     wasm_bindgen_futures::spawn_local(async move {
@@ -609,6 +709,7 @@ struct WebShell {
     show_perf_hud: bool,
     last_frame_ms: f64,
     smoothed_fps: f64,
+    viewport_lock: crate::viewport_lock::ViewportLock,
 }
 
 impl WebShell {
@@ -836,7 +937,18 @@ impl eframe::App for WebShell {
                 }
             });
         }
+        if let Some(idx) = self.app.session.active_index()
+            && let Some(view) = self.app.ui.views.get_mut(idx)
+        {
+            self.viewport_lock.enforce(view);
+        }
         self.app.ui_frame(ui, frame);
+        let current_view = self.app.session.active_index().and_then(|idx| {
+            let view = self.app.ui.views.get_mut(idx)?;
+            self.viewport_lock.enforce(view);
+            Some((view.rotation, view.zoom, view.center))
+        });
+        self.viewport_lock.ui(ui.ctx(), current_view);
         self.show_perf_overlay(ui.ctx());
         self.save_presets(ui.ctx());
     }

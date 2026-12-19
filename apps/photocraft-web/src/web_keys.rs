@@ -76,6 +76,17 @@ pub(crate) fn should_prevent_browser_chord(key: &str, code: &str, mods: Modifier
     )
 }
 
+/// Additional chords (`Ctrl+T` Free Transform, `Ctrl+W` Close Document, `Ctrl+N` New Document,
+/// `Ctrl+R` Rulers) intercepted only while in fullscreen (where Android Chrome Keyboard Lock can
+/// hand them to the app instead of the browser).
+pub(crate) fn should_prevent_fullscreen_chord(key: &str, code: &str, mods: Modifiers, alt_graph: bool, composing: bool) -> bool {
+    if composing || alt_graph || !(mods.ctrl || mods.mac_cmd) {
+        return false;
+    }
+    let key_lower = key.to_ascii_lowercase();
+    matches!(key_lower.as_str(), "t" | "w" | "n" | "r") || matches!(code, "KeyT" | "KeyW" | "KeyN" | "KeyR")
+}
+
 pub(crate) fn active_find_bindings(app: &PhotocraftApp) -> FindBindings {
     let primary = shortcuts::chord(app, SEARCH_COMMAND).map(|chord| chord.to_egui_shortcut());
     let alternates = shortcuts::effective_alternates(app, SEARCH_COMMAND);

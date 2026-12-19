@@ -12,5 +12,10 @@ xtask-gate = "run --locked -p xtask --no-default-features -- ci"
 # (CI, packaging); only `RUSTFLAGS` replaces them. The print DLLs' delay-loads stay in the app's
 # and CLI's build.rs: without those the exe doesn't start on some Windows images (#5884), so
 # they must hold for any cargo invocation, also one that never reads this file.
+# WebAssembly SIMD + bulk-memory for fast single-threaded brush, filter and raster paths on
+# Snapdragon 8 Gen 1 (Galaxy Tab S8 Chrome) and Apple A12Z (iPad Pro 2020 Safari 16.4+/27).
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext"]
+
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-Clink-arg=/DELAYLOAD:opengl32.dll", "-Clink-arg=delayimp.lib"]

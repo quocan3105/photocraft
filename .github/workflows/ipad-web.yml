@@ -1,5 +1,6 @@
-# Build PhotoCraft web tối ưu cho iPad Pro 2020 (A12Z, 6 GB RAM, iPadOS 27, Apple Pencil 2, Magic Keyboard).
-# Chạy hoàn toàn trên GitHub Actions (ubuntu-latest).
+# Build PhotoCraft web tối ưu cho Galaxy Tab S8 (S Pen + DeX) & iPad Pro 2020 (Apple Pencil 2 + Magic Keyboard).
+# Dùng Single-WASM (dist/web) để trình duyệt (Chrome V8 / Safari JSC) lưu Native WASM Code Cache trên ổ cứng
+# cho tốc độ mở app lần sau < 1s (GitHub Pages cho phép file đơn tới 100 MiB và tự nén gzip/Brotli khi truyền).
 name: iPad Web Build
 
 on:
@@ -17,10 +18,26 @@ concurrency:
 jobs:
   build-web:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
     steps:
+      - name: Free runner disk space and add 16 GiB swap
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          size=$(( $(df --output=avail -B1G / | tail -n 1 | tr -dc '0-9') - 20 ))
+          if [ "$size" -gt 16 ]; then size=16; fi
+          if [ "$size" -ge 2 ]; then
+            sudo fallocate -l "${size}G" /craft-web-swap
+            sudo chmod 600 /craft-web-swap
+            sudo mkswap /craft-web-swap >/dev/null
+            sudo swapon /craft-web-swap
+            free -h
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -48,23 +65,27 @@ jobs:
       - name: Run unit tests (photocraft-web, photocraft-raster)
         run: cargo test -p photocraft-web -p photocraft-raster --locked
 
-      - name: Build and package web release
+      - name: Build single-WASM web bundle (native code-cache ready)
         env:
-          PHOTOCRAFT_WEB_WASM_OPT_CONVERGE: "0"
           PHOTOCRAFT_BUILD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          packaging/web/package.sh
-          zip_file=$(ls dist/release/photocraft-web-*.zip | head -n1)
-          echo "ZIP_FILE=$zip_file" >> "$GITHUB_ENV"
-          echo "VERSION_NAME=$(basename "$zip_file" .zip)" >> "$GITHUB_ENV"
-          ls -lh "$zip_file"
+          # Strip --converge for faster CI build while keeping -O2 + SIMD speed.
+          cp apps/photocraft-web/index.html apps/photocraft-web/index.html.orig
+          trap 'mv -f apps/photocraft-web/index.html.orig apps/photocraft-web/index.html' EXIT
+          sed -i 's| data-wasm-opt-params="--converge"||' apps/photocraft-web/index.html
+          (cd apps/photocraft-web && trunk build --release)
+          mkdir -p dist/release/stage/photocraft-web-ipad
+          cp -R dist/web/. dist/release/stage/photocraft-web-ipad/
+          cp packaging/web/_headers packaging/web/.htaccess dist/release/stage/photocraft-web-ipad/
+          (cd dist/release/stage && zip -qr9 ../photocraft-web-ipad.zip photocraft-web-ipad)
+          ls -lh dist/web/*.wasm dist/release/photocraft-web-ipad.zip
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: photocraft-web-ipad
-          path: ${{ env.ZIP_FILE }}
+          path: dist/release/photocraft-web-ipad.zip
           retention-days: 14
 
       - name: Publish ipad-latest GitHub Release
@@ -72,14 +93,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          cp "$ZIP_FILE" dist/release/photocraft-web-ipad.zip
-          notes="Bản PhotoCraft web tối ưu cho iPad Pro 2020 (A12Z, 6 GB RAM ceiling 1800 MiB, iPadOS 27, Apple Pencil 2 240 Hz coalesced + tilt + palm rejection, Magic Keyboard Cmd/Ctrl protection, PWA safe-area).\nNguồn: ${VERSION_NAME} @ ${GITHUB_SHA::12}"
-          if gh release view ipad-latest >/dev/null 2>&1; then
-            gh release upload ipad-latest dist/release/photocraft-web-ipad.zip --clobber
-            gh release edit ipad-latest --title "PhotoCraft iPad 2020 (${VERSION_NAME})" --notes "$(printf '%b' "$notes")"
+          notes="PhotoCraft Tablet (Galaxy Tab S8 S Pen + iPad Pro 2020): WASM +simd128, opt-level=2, Single-WASM Native Code Cache, Viewport Lock (Góc/Zoom/Khung), S Pen Hover + nút hông, Android contextmenu/Back guard, Keyboard Lock fullscreen.\nCommit: ${GITHUB_SHA::12}"
+          if gh release view ipad-latest -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload ipad-latest dist/release/photocraft-web-ipad.zip -R "${{ github.repository }}" --clobber
+            gh release edit ipad-latest -R "${{ github.repository }}" --title "PhotoCraft Tablet (${GITHUB_SHA::7})" --notes "$(printf '%b' "$notes")"
           else
             gh release create ipad-latest dist/release/photocraft-web-ipad.zip \
-              --title "PhotoCraft iPad 2020 (${VERSION_NAME})" \
+              -R "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "PhotoCraft Tablet (${GITHUB_SHA::7})" \
               --notes "$(printf '%b' "$notes")" \
               --prerelease
           fi

@@ -37,6 +37,9 @@ mod indexed_presets;
 mod web;
 
 #[cfg(any(target_arch = "wasm32", test))]
+mod viewport_lock;
+
+#[cfg(any(target_arch = "wasm32", test))]
 mod web_keys;
 
 #[cfg(target_arch = "wasm32")]
