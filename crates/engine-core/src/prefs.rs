@@ -54,7 +54,7 @@ choice!(
     /// Length units for rulers, the Info panel and size dialogs.
     Unit { Pixels = "pixels", Inches = "inches", Centimeters = "cm", Millimeters = "mm", Points = "points", Picas = "picas", Percent = "percent" } default Pixels
 );
-choice!(TypeUnit { Points = "points", Pixels = "pixels", Millimeters = "mm" } default Points);
+choice!(TypeUnit { Pixels = "pixels", Points = "points", Millimeters = "mm" } default Points);
 choice!(PointSize { PostScript = "postScript", Traditional = "traditional" } default PostScript);
 choice!(Interpolation { BicubicAutomatic = "bicubicAutomatic", Nearest = "nearestNeighbor", Bilinear = "bilinear", Bicubic = "bicubic", BicubicSmoother = "bicubicSmoother", BicubicSharper = "bicubicSharper", PreserveDetails = "preserveDetails" } default BicubicAutomatic);
 choice!(ColorPicker { Adobe = "adobe", System = "system" } default Adobe);
@@ -805,6 +805,7 @@ pub mod save_formats;
 mod saved;
 mod shortcuts;
 mod store;
+pub mod taskspaces;
 mod toolbar_presets;
 mod validate;
 
@@ -1483,12 +1484,18 @@ pub struct TypePrefs {
     /// (#17395). Off by default, as in the reference application.
     pub enable_glyph_alternates: bool,
     pub fill_new_type_layers_with_placeholder: bool,
+    /// Typing "1. ", "a) ", "* " or "- " at a paragraph start makes the paragraph a numbered, lettered or bulleted list
+    /// item instead of keeping the characters (#17396). On by default, as in the reference application.
+    pub auto_list_detection: bool,
     pub recent_fonts: u32,
     pub text_engine: TextEngine,
     pub font_preview: FontPreview,
     /// Favourite font families, starred in the font menu (`type.font.favorite`), in the order
     /// they were added.
     pub favorite_fonts: Vec<String>,
+    /// While a type layer is edited, words the spelling checker does not know get a wavy underline on the canvas
+    /// (#8204). On by default. The underline is drawn over the canvas only, never into the layer, an export or a file.
+    pub check_spelling_as_you_type: bool,
 }
 
 impl Default for TypePrefs {
@@ -1505,6 +1512,8 @@ impl Default for TypePrefs {
             recent_fonts: 10,
             favorite_fonts: Vec::new(),
             enable_glyph_alternates: false,
+            auto_list_detection: true,
+            check_spelling_as_you_type: true,
         }
     }
 }
@@ -1983,7 +1992,7 @@ pub const DEFAULT_TOOLBAR: &[&[&str]] = &[
     &["CloneStamp", "PatternStamp"],
     &["HistoryBrush", "ArtHistoryBrush"],
     &["Eraser", "BackgroundEraser", "MagicEraser"],
-    &["Gradient", "PaintBucket"],
+    &["Gradient", "PaintBucket", "OutlineFill"],
     &["Blur", "Sharpen", "Smudge"],
     &["AdjustmentBrush"],
     &["Dodge", "Burn", "Sponge"],
@@ -2692,6 +2701,10 @@ mod raw_defaults_space_default_tests;
 #[cfg(test)]
 #[path = "prefs/reset_keeps_workspaces_tests.rs"]
 mod reset_keeps_workspaces_tests;
+
+#[cfg(test)]
+#[path = "prefs/type_units_order_tests.rs"]
+mod type_units_order_tests;
 
 #[cfg(test)]
 #[path = "prefs/tests.rs"]
