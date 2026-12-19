@@ -9,7 +9,6 @@ use photocraft_geom::Rect;
 /// A small working set beyond 32 shapes should reuse its tiles at every sample depth.
 #[test]
 fn small_shape_working_sets_keep_their_cached_tiles() {
-    let _cache = crate::lock_shape_split_cache();
     let canvas = Rect::new(0, 0, 400, 240);
     let shapes: Vec<_> = (0..40)
         .map(|i| {
@@ -22,6 +21,7 @@ fn small_shape_working_sets_keep_their_cached_tiles() {
             }
         })
         .collect();
+    let _cache = crate::lock_shape_split_cache();
     for depth in SampleType::ALL {
         shape_split::purge_cache();
         let first: Vec<_> = shapes.iter().map(|shape| shape_split::split(shape, canvas, depth).expect("stroked shape")).collect();
