@@ -33,6 +33,49 @@ fn is_ascii_letter(key: &str) -> bool {
     matches!(key.as_bytes(), [b] if b.is_ascii_alphabetic())
 }
 
+/// Returns `true` for Cmd/Ctrl chords on the canvas that PhotoCraft uses and Safari would
+/// otherwise intercept (for example `Cmd+Z` Undo Close Tab, `Cmd+=`/`Cmd+-` page zoom, `Cmd+S`
+/// Save Page, `Cmd+O` Open File). Leaves typing, IME composition, AltGr, clipboard (`C`/`V`/`X`),
+/// reload (`R`) and dynamic `Cmd+F` (handled by `listen_for_search`) with the browser.
+pub(crate) fn should_prevent_browser_chord(key: &str, code: &str, mods: Modifiers, alt_graph: bool, composing: bool) -> bool {
+    if composing || alt_graph || !(mods.ctrl || mods.mac_cmd) {
+        return false;
+    }
+    let key_lower = key.to_ascii_lowercase();
+    if matches!(key_lower.as_str(), "c" | "v" | "x" | "r" | "f") || matches!(code, "KeyC" | "KeyV" | "KeyX" | "KeyR" | "KeyF") {
+        return false;
+    }
+    matches!(
+        key_lower.as_str(),
+        "z" | "=" | "+" | "-" | "_" | "0" | "1" | "s" | "o" | "p" | "g" | "d" | "j" | "e" | "l" | "m" | "u" | "b" | "i" | "k" | "h" | "[" | "]" | "'" | ";"
+    ) || matches!(
+        code,
+        "KeyZ"
+            | "Equal"
+            | "Minus"
+            | "Digit0"
+            | "Digit1"
+            | "KeyS"
+            | "KeyO"
+            | "KeyP"
+            | "KeyG"
+            | "KeyD"
+            | "KeyJ"
+            | "KeyE"
+            | "KeyL"
+            | "KeyM"
+            | "KeyU"
+            | "KeyB"
+            | "KeyI"
+            | "KeyK"
+            | "KeyH"
+            | "BracketLeft"
+            | "BracketRight"
+            | "Quote"
+            | "Semicolon"
+    )
+}
+
 pub(crate) fn active_find_bindings(app: &PhotocraftApp) -> FindBindings {
     let primary = shortcuts::chord(app, SEARCH_COMMAND).map(|chord| chord.to_egui_shortcut());
     let alternates = shortcuts::effective_alternates(app, SEARCH_COMMAND);
@@ -136,5 +179,38 @@ mod tests {
         assert!(canvas_owns_find(blocked.with_current_availability(&app)));
         assert_eq!(app.session.prefs.rev(), prefs_revision, "the same binding is blocked only while About is open");
         Ok(())
+    }
+
+    #[test]
+    fn magic_keyboard_chords_are_kept_from_safari_without_blocking_clipboard_or_typing() {
+        let cmd = Modifiers::MAC_CMD | Modifiers::COMMAND;
+        for (key, code, mods) in [
+            ("z", "KeyZ", cmd),
+            ("Z", "KeyZ", cmd | Modifiers::SHIFT),
+            ("=", "Equal", cmd),
+            ("-", "Minus", cmd),
+            ("0", "Digit0", cmd),
+            ("s", "KeyS", cmd),
+            ("o", "KeyO", cmd),
+            ("d", "KeyD", cmd),
+            ("j", "KeyJ", cmd),
+            ("g", "KeyG", cmd),
+            ("[", "BracketLeft", cmd),
+            ("]", "BracketRight", cmd),
+        ] {
+            assert!(should_prevent_browser_chord(key, code, mods, false, false), "{key} ({code})");
+        }
+        for (key, code, mods, alt_graph, composing) in [
+            ("z", "KeyZ", Modifiers::NONE, false, false),
+            ("c", "KeyC", cmd, false, false),
+            ("v", "KeyV", cmd, false, false),
+            ("x", "KeyX", cmd, false, false),
+            ("r", "KeyR", cmd, false, false),
+            ("f", "KeyF", cmd, false, false),
+            ("z", "KeyZ", cmd | Modifiers::ALT, true, false),
+            ("z", "KeyZ", cmd, false, true),
+        ] {
+            assert!(!should_prevent_browser_chord(key, code, mods, alt_graph, composing), "{key} ({code})");
+        }
     }
 }

@@ -69,6 +69,17 @@ pub fn start() {
         if let Some(mb) = crate::diagnostics::free_mb(&q) {
             photocraft_raster::headroom::simulate_available(Some(crate::diagnostics::free_bytes(mb)));
         }
+        // `?ceiling-mb=N`: cap the wasm32 memory ceiling (useful on iPadOS where Safari kills tabs
+        // before the 4 GiB architectural limit). Default to 1800 MiB on iPad / touch Apple devices
+        // (iPad Pro 2020 has 6 GB RAM) unless overridden by `?ceiling-mb=` or `?free-mb=`.
+        let ceiling_mb = query_param(&q, "ceiling-mb").and_then(|s| s.parse::<u64>().ok()).or_else(|| {
+            (crate::diagnostics::free_mb(&q).is_none() && is_ipad_like()).then_some(1800)
+        });
+        if let Some(mb) = ceiling_mb {
+            photocraft_raster::headroom::set_ceiling(Some(crate::diagnostics::free_bytes(mb)));
+            log::info!("photocraft-web: memory ceiling set to {mb} MiB");
+        }
+        let ui_scale = query_param(&q, "scale").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(0.75, 1.75));
         let mut options = eframe::WebOptions::default();
         photocraft_ui_egui::gpu_canvas::use_adapter_limits(&mut options.wgpu_options.wgpu_setup);
         if q.contains("webgl")
@@ -127,6 +138,10 @@ pub fn start() {
                         );
                     }
                     listen_pen(&pen_target, app.stylus.feed.clone());
+                    listen_magic_keyboard();
+                    if let Some(scale) = ui_scale {
+                        cc.egui_ctx.set_zoom_factor(scale);
+                    }
                     app.set_theme(&cc.egui_ctx, AppTheme::pro());
                     if let Some(rs) = cc.wgpu_render_state.clone()
                         && !force_cpu
@@ -200,30 +215,88 @@ fn listen_for_search(canvas: &web_sys::HtmlCanvasElement, bindings: Rc<Cell<Find
     eframe::WebOptions { should_stop_propagation, ..options }
 }
 
-/// Pen pressure, tilt, twist and the eraser button from Pointer Events (eframe forwards none of them for pens) into
-/// the app's stylus feed. The sample is kept through `pointerup` so the stroke's last points keep
-/// their pressure; hovering, a mouse, or leaving the canvas clears it.
+/// Pen pressure, tilt, twist, coalesced 240 Hz samples and the eraser button from Pointer Events
+/// (eframe forwards none of them for pens) into the app's stylus feed, plus palm rejection while
+/// an Apple Pencil is down and canvas focus restore after a stroke so Magic Keyboard shortcuts keep
+/// working.
 fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::stylus::StylusFeed) {
     use photocraft_ui_egui::stylus::PenSample;
     use wasm_bindgen::closure::Closure;
     let rotation_state = Rc::new(Cell::new(crate::pen_rotation::RotationTracker::default()));
+    let pen_active = Rc::new(Cell::new(false));
+    let opts = web_sys::AddEventListenerOptions::new();
+    opts.set_capture(true);
+    opts.set_passive(false);
+
     for kind in ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerleave"] {
         let feed = feed.clone();
         let rotation_state = rotation_state.clone();
+        let pen_active = pen_active.clone();
+        let canvas = target.clone();
         let cb = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |e: web_sys::PointerEvent| {
             let ty = e.type_();
-            if ty == "pointerup" && e.pointer_type() == "pen" {
+            let ptype = e.pointer_type();
+            if ptype == "touch" {
+                // Palm rejection: drop resting-palm touch events while Apple Pencil is active.
+                if pen_active.get() {
+                    e.stop_immediate_propagation();
+                    if e.cancelable() {
+                        e.prevent_default();
+                    }
+                    return;
+                }
+                if ty == "pointerup" && e.target().as_ref() == Some(canvas.unchecked_ref::<web_sys::EventTarget>()) {
+                    canvas.focus().ok();
+                }
+                return;
+            }
+            if ptype != "pen" {
+                if ty == "pointerdown" || ty == "pointermove" {
+                    feed.set(None);
+                }
+                return;
+            }
+            if ty == "pointerdown" {
+                pen_active.set(true);
+            } else if matches!(ty.as_str(), "pointerup" | "pointercancel" | "pointerleave") {
+                pen_active.set(false);
+            }
+            if ty == "pointerup" {
                 let mut tracker = rotation_state.get();
                 tracker.clear();
                 rotation_state.set(tracker);
+                canvas.focus().ok();
                 return;
             }
-            let pen = e.pointer_type() == "pen" && e.buttons() != 0 && ty != "pointercancel" && ty != "pointerleave";
+            let pen = e.buttons() != 0 && ty != "pointercancel" && ty != "pointerleave";
+            // Push high-frequency coalesced Apple Pencil samples (up to 240 Hz on iPad) before
+            // the main sample so fast curves stay smooth.
+            if pen
+                && ty == "pointermove"
+                && js_sys::Reflect::has(&e, &"getCoalescedEvents".into()).unwrap_or(false)
+            {
+                let mut tracker = rotation_state.get();
+                for item in e.get_coalesced_events().iter() {
+                    if let Ok(c) = item.dyn_into::<web_sys::PointerEvent>() {
+                        let c_rot = c.twist() as f32;
+                        let c_rot_avail = tracker.observe(c.pointer_id(), c.twist());
+                        feed.set(Some(PenSample {
+                            rotation_available: c_rot_avail,
+                            pressure: c.pressure(),
+                            tilt_x: c.tilt_x() as f32,
+                            tilt_y: c.tilt_y() as f32,
+                            rotation: c_rot,
+                            eraser: c.buttons() & 32 != 0,
+                        }));
+                    }
+                }
+                rotation_state.set(tracker);
+            }
             // The spec requires unsupported twist to be zero. Only a valid nonzero report
             // establishes the current pointer; retain later zero readings until it leaves/ends.
             let rotation = e.twist() as f32;
             let mut tracker = rotation_state.get();
-            let rotation_available = if e.pointer_type() == "pen" && ty != "pointercancel" && ty != "pointerleave" {
+            let rotation_available = if ty != "pointercancel" && ty != "pointerleave" {
                 tracker.observe(e.pointer_id(), e.twist())
             } else {
                 tracker.clear();
@@ -241,9 +314,67 @@ fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::sty
                 eraser,
             }));
         });
-        if target.add_event_listener_with_callback(kind, cb.as_ref().unchecked_ref()).is_ok() {
+        if target.add_event_listener_with_callback_and_add_event_listener_options(kind, cb.as_ref().unchecked_ref(), &opts).is_ok() {
             cb.forget();
         }
+    }
+
+    // Drop paired DOM touch events from a resting palm while Apple Pencil is down so Safari never
+    // fires twin touch/scroll events during a stroke.
+    for kind in ["touchstart", "touchmove"] {
+        let pen_active = pen_active.clone();
+        let cb = Closure::<dyn FnMut(web_sys::TouchEvent)>::new(move |e: web_sys::TouchEvent| {
+            if pen_active.get() {
+                e.stop_immediate_propagation();
+                if e.cancelable() {
+                    e.prevent_default();
+                }
+            }
+        });
+        if target.add_event_listener_with_callback_and_add_event_listener_options(kind, cb.as_ref().unchecked_ref(), &opts).is_ok() {
+            cb.forget();
+        }
+    }
+}
+
+/// Prevents Safari from hijacking Magic Keyboard Cmd/Ctrl chords (such as `Cmd+Z` Undo Close Tab,
+/// `Cmd+=`/`Cmd+-` page zoom, `Cmd+S`, `Cmd+O`) when focus is on the canvas or eframe's hidden
+/// text input right after it.
+fn listen_magic_keyboard() {
+    use wasm_bindgen::closure::Closure;
+    let Some(window) = web_sys::window() else { return };
+    let cb = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |e: web_sys::KeyboardEvent| {
+        if STOPPED.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(target) = e.target() else { return };
+        let to_app = target.has_type::<web_sys::HtmlCanvasElement>()
+            || target
+                .dyn_ref::<web_sys::HtmlInputElement>()
+                .and_then(|input| input.previous_element_sibling())
+                .is_some_and(|before| before.has_type::<web_sys::HtmlCanvasElement>());
+        if !to_app {
+            return;
+        }
+        let mods = egui::Modifiers {
+            alt: e.alt_key(),
+            ctrl: e.ctrl_key(),
+            shift: e.shift_key(),
+            mac_cmd: e.meta_key(),
+            command: e.ctrl_key() || e.meta_key(),
+        };
+        if crate::web_keys::should_prevent_browser_chord(
+            &e.key(),
+            &e.code(),
+            mods,
+            e.get_modifier_state("AltGraph"),
+            e.is_composing(),
+        ) {
+            e.prevent_default();
+        }
+    });
+    if window.add_event_listener_with_callback_and_bool("keydown", cb.as_ref().unchecked_ref(), true).is_ok() {
+        cb.forget();
     }
 }
 
@@ -364,6 +495,22 @@ fn show_stopped(trap_message: &str) {
 
 fn query() -> String {
     web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default()
+}
+
+fn query_param<'a>(q: &'a str, name: &str) -> Option<&'a str> {
+    q.trim_start_matches('?').split('&').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('=')).filter(|v| !v.is_empty())
+}
+
+/// Detects iPadOS Safari (desktop-class iPad reports `MacIntel` with `maxTouchPoints > 1`, older
+/// reports `iPad` in the user agent).
+fn is_ipad_like() -> bool {
+    let Some(nav) = web_sys::window().map(|w| w.navigator()) else { return false };
+    let ua = nav.user_agent().unwrap_or_default();
+    if ua.contains("iPad") {
+        return true;
+    }
+    let platform = nav.platform().unwrap_or_default();
+    platform == "MacIntel" && nav.max_touch_points() > 1
 }
 
 /// Reads the served font manifest, if the host has one, and lists its families in the font menus.

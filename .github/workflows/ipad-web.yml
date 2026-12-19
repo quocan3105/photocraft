@@ -1,0 +1,85 @@
+# Build PhotoCraft web tối ưu cho iPad Pro 2020 (A12Z, 6 GB RAM, iPadOS 27, Apple Pencil 2, Magic Keyboard).
+# Chạy hoàn toàn trên GitHub Actions (ubuntu-latest).
+name: iPad Web Build
+
+on:
+  push:
+    branches: [ipad-2020]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ipad-web-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: true
+          cache-on-failure: true
+
+      - name: Install trunk
+        uses: storytold/craft-common-actions/actions/install-trunk@main
+        with:
+          trunk-version: "0.21.14"
+
+      - name: Run unit tests (photocraft-web, photocraft-raster)
+        run: cargo test -p photocraft-web -p photocraft-raster --locked
+
+      - name: Build and package web release
+        env:
+          PHOTOCRAFT_WEB_WASM_OPT_CONVERGE: "0"
+          PHOTOCRAFT_BUILD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          packaging/web/package.sh
+          zip_file=$(ls dist/release/photocraft-web-*.zip | head -n1)
+          echo "ZIP_FILE=$zip_file" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=$(basename "$zip_file" .zip)" >> "$GITHUB_ENV"
+          ls -lh "$zip_file"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: photocraft-web-ipad
+          path: ${{ env.ZIP_FILE }}
+          retention-days: 14
+
+      - name: Publish ipad-latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp "$ZIP_FILE" dist/release/photocraft-web-ipad.zip
+          notes="Bản PhotoCraft web tối ưu cho iPad Pro 2020 (A12Z, 6 GB RAM ceiling 1800 MiB, iPadOS 27, Apple Pencil 2 240 Hz coalesced + tilt + palm rejection, Magic Keyboard Cmd/Ctrl protection, PWA safe-area).\nNguồn: ${VERSION_NAME} @ ${GITHUB_SHA::12}"
+          if gh release view ipad-latest >/dev/null 2>&1; then
+            gh release upload ipad-latest dist/release/photocraft-web-ipad.zip --clobber
+            gh release edit ipad-latest --title "PhotoCraft iPad 2020 (${VERSION_NAME})" --notes "$(printf '%b' "$notes")"
+          else
+            gh release create ipad-latest dist/release/photocraft-web-ipad.zip \
+              --title "PhotoCraft iPad 2020 (${VERSION_NAME})" \
+              --notes "$(printf '%b' "$notes")" \
+              --prerelease
+          fi

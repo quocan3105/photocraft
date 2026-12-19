@@ -32,6 +32,27 @@ pub const RESERVE: u64 = 128 << 20;
 const OFF: u64 = u64::MAX;
 
 static SIMULATED: AtomicU64 = AtomicU64::new(OFF);
+static CEILING_OVERRIDE: AtomicU64 = AtomicU64::new(OFF);
+
+/// Caps the wasm32 memory ceiling seen by [`ensure`] and [`below`] below the architectural 4 GiB
+/// address space (`None` restores 4 GiB). Useful on devices like iPad Pro 2020 (6 GB RAM) where
+/// Safari terminates tabs well below 4 GiB so the low-memory warning triggers before a hard kill.
+pub fn set_ceiling(bytes: Option<u64>) {
+    CEILING_OVERRIDE.store(bytes.unwrap_or(OFF), Ordering::SeqCst);
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn ceiling_override() -> Option<u64> {
+    match CEILING_OVERRIDE.load(Ordering::SeqCst) {
+        OFF => None,
+        n => Some(n),
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn effective_ceiling(max_ceiling: u64) -> u64 {
+    ceiling_override().map_or(max_ceiling, |c| c.min(max_ceiling))
+}
 
 /// Pretends that only `bytes` can be allocated (`None` stops pretending). The simulation is
 /// process-wide and applies on every target. It is for tests and the web build's `?free-mb`
@@ -57,7 +78,26 @@ fn can_allocate(bytes: u64) -> bool {
     if let Some(available) = simulated() {
         return bytes <= available;
     }
+    if !within_ceiling(bytes) {
+        return false;
+    }
     trial(bytes)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn within_ceiling(total: u64) -> bool {
+    match ceiling_override() {
+        Some(ceiling) => {
+            let used = (core::arch::wasm32::memory_size::<0>() as u64).saturating_mul(64 << 10);
+            used.saturating_add(total) <= ceiling.min(WASM32_CEILING)
+        }
+        None => true,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn within_ceiling(_total: u64) -> bool {
+    true
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -96,7 +136,7 @@ pub fn below(bytes: u64) -> bool {
 #[cfg(target_arch = "wasm32")]
 fn linear_memory_left() -> Option<u64> {
     let used = (core::arch::wasm32::memory_size::<0>() as u64).saturating_mul(64 << 10);
-    Some(WASM32_CEILING.saturating_sub(used))
+    Some(effective_ceiling(WASM32_CEILING).saturating_sub(used))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -118,6 +158,7 @@ mod tests {
         fn new() -> Self {
             let guard = Guard(LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
             simulate_available(None);
+            set_ceiling(None);
             guard
         }
     }
@@ -125,6 +166,7 @@ mod tests {
     impl Drop for Guard {
         fn drop(&mut self) {
             simulate_available(None);
+            set_ceiling(None);
         }
     }
 
@@ -163,5 +205,18 @@ mod tests {
         assert!(ensure(0).is_err());
         simulate_available(None);
         assert!(ensure(0).is_ok());
+    }
+
+    #[test]
+    fn ceiling_override_clamps_to_architectural_limit() {
+        let _g = Guard::new();
+        let max = 4u64 << 30;
+        assert_eq!(effective_ceiling(max), max);
+        set_ceiling(Some(1800 * MIB));
+        assert_eq!(effective_ceiling(max), 1800 * MIB);
+        set_ceiling(Some(8u64 << 30));
+        assert_eq!(effective_ceiling(max), max);
+        set_ceiling(None);
+        assert_eq!(effective_ceiling(max), max);
     }
 }
