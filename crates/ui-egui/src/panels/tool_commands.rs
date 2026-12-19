@@ -27,9 +27,11 @@ pub(crate) enum ToolCommand {
     SingleRowMarquee,
     #[command(label = "Single Column Marquee Tool", icon = "marquee_column", kind = "tool", group = "tools", alias = "tools.select.singleColumnMarquee")]
     SingleColumnMarquee,
+    #[command(label = "Selection Brush Tool", icon = "selection-brush", kind = "tool", group = "L", default = "L", alias = "tools.select.selectionBrush")]
+    SelectionBrush,
     #[command(label = "Lasso Tool", icon = "lasso", kind = "tool", group = "L", default = "L", alias = "tools.select.lasso")]
     Lasso,
-    #[command(label = "Polygonal Lasso Tool", icon = "pentagon", kind = "tool", group = "L", default = "L", alias = "tools.select.polygonLasso")]
+    #[command(label = "Polygonal Lasso Tool", icon = "lasso-polygon", kind = "tool", group = "L", default = "L", alias = "tools.select.polygonLasso")]
     PolygonLasso,
     #[command(label = "Magnetic Lasso Tool", icon = "lasso_magnetic", kind = "tool", group = "L", default = "L", alias = "tools.select.magneticLasso")]
     MagneticLasso,
@@ -67,6 +69,8 @@ pub(crate) enum ToolCommand {
     Gradient,
     #[command(label = "Paint Bucket Tool", icon = "paint_bucket", kind = "tool", group = "G", default = "G", alias = "tools.select.paintBucket")]
     PaintBucket,
+    #[command(label = "Outline Fill Tool", icon = "outline-fill", kind = "tool", group = "G", default = "G", alias = "tools.select.outlineFill")]
+    OutlineFill,
     #[command(label = "Horizontal Type Tool", icon = "type", kind = "tool", group = "T", default = "T", alias = "tools.select.type")]
     Type,
     #[command(label = "Vertical Type Tool", icon = "type-vertical", kind = "tool", group = "T", default = "T", alias = "tools.select.verticalType")]
@@ -98,7 +102,7 @@ pub(crate) enum ToolCommand {
     Patch,
     #[command(label = "Content-Aware Move Tool", icon = "arrow-left-right", kind = "tool", group = "J", default = "J", alias = "tools.select.contentAwareMove")]
     ContentAwareMove,
-    #[command(label = "Red Eye Tool", icon = "eye", kind = "tool", group = "J", default = "J", alias = "tools.select.redEye")]
+    #[command(label = "Red Eye Tool", icon = "red-eye", kind = "tool", group = "J", default = "J", alias = "tools.select.redEye")]
     RedEye,
     #[command(label = "Clone Stamp Tool", icon = "stamp", kind = "tool", group = "S", default = "S", alias = "tools.select.cloneStamp")]
     CloneStamp,
@@ -183,6 +187,7 @@ pub(crate) fn command_of(tool: Tool) -> ToolCommand {
         Tool::EllipseMarquee => ToolCommand::EllipseMarquee,
         Tool::SingleRowMarquee => ToolCommand::SingleRowMarquee,
         Tool::SingleColumnMarquee => ToolCommand::SingleColumnMarquee,
+        Tool::SelectionBrush => ToolCommand::SelectionBrush,
         Tool::Lasso => ToolCommand::Lasso,
         Tool::PolygonLasso => ToolCommand::PolygonLasso,
         Tool::MagneticLasso => ToolCommand::MagneticLasso,
@@ -203,6 +208,7 @@ pub(crate) fn command_of(tool: Tool) -> ToolCommand {
         Tool::MagicEraser => ToolCommand::MagicEraser,
         Tool::Gradient => ToolCommand::Gradient,
         Tool::PaintBucket => ToolCommand::PaintBucket,
+        Tool::OutlineFill => ToolCommand::OutlineFill,
         Tool::Type => ToolCommand::Type,
         Tool::VerticalType => ToolCommand::VerticalType,
         Tool::HorizontalTypeMask => ToolCommand::HorizontalTypeMask,
@@ -260,6 +266,7 @@ pub(crate) fn tool_of(command: ToolCommand) -> Tool {
         ToolCommand::EllipseMarquee => Tool::EllipseMarquee,
         ToolCommand::SingleRowMarquee => Tool::SingleRowMarquee,
         ToolCommand::SingleColumnMarquee => Tool::SingleColumnMarquee,
+        ToolCommand::SelectionBrush => Tool::SelectionBrush,
         ToolCommand::Lasso => Tool::Lasso,
         ToolCommand::PolygonLasso => Tool::PolygonLasso,
         ToolCommand::MagneticLasso => Tool::MagneticLasso,
@@ -280,6 +287,7 @@ pub(crate) fn tool_of(command: ToolCommand) -> Tool {
         ToolCommand::MagicEraser => Tool::MagicEraser,
         ToolCommand::Gradient => Tool::Gradient,
         ToolCommand::PaintBucket => Tool::PaintBucket,
+        ToolCommand::OutlineFill => Tool::OutlineFill,
         ToolCommand::Type => Tool::Type,
         ToolCommand::VerticalType => Tool::VerticalType,
         ToolCommand::HorizontalTypeMask => Tool::HorizontalTypeMask,
