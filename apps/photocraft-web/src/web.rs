@@ -65,15 +65,17 @@ pub fn start() {
         };
         let q = query();
         let force_cpu = q.contains("cpu");
+        let show_perf_hud = q.trim_start_matches('?').split('&').any(|kv| kv == "perf" || kv == "perf=1");
+        let ipad = is_ipad_like();
         // `?free-mb=N`: the memory gates and the low-memory warning see only N MiB (diagnostics).
         if let Some(mb) = crate::diagnostics::free_mb(&q) {
             photocraft_raster::headroom::simulate_available(Some(crate::diagnostics::free_bytes(mb)));
         }
         // `?ceiling-mb=N`: cap the wasm32 memory ceiling (useful on iPadOS where Safari kills tabs
-        // before the 4 GiB architectural limit). Default to 1800 MiB on iPad / touch Apple devices
-        // (iPad Pro 2020 has 6 GB RAM) unless overridden by `?ceiling-mb=` or `?free-mb=`.
+        // before the 4 GiB architectural limit). Default to 2200 MiB on iPad Pro 2020 (6 GB RAM)
+        // unless overridden by `?ceiling-mb=` or `?free-mb=`.
         let ceiling_mb = query_param(&q, "ceiling-mb").and_then(|s| s.parse::<u64>().ok()).or_else(|| {
-            (crate::diagnostics::free_mb(&q).is_none() && is_ipad_like()).then_some(1800)
+            (crate::diagnostics::free_mb(&q).is_none() && ipad).then_some(2200)
         });
         if let Some(mb) = ceiling_mb {
             photocraft_raster::headroom::set_ceiling(Some(crate::diagnostics::free_bytes(mb)));
@@ -82,10 +84,11 @@ pub fn start() {
         let ui_scale = query_param(&q, "scale").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(0.75, 1.75));
         let mut options = eframe::WebOptions::default();
         photocraft_ui_egui::gpu_canvas::use_adapter_limits(&mut options.wgpu_options.wgpu_setup);
-        if q.contains("webgl")
-            && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
-        {
-            create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
+            create.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
+            if q.contains("webgl") {
+                create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+            }
         }
         // Hydrate before constructing an interactive session: a late load must never undo a
         // user deletion/reorder. Storage denial or timeout still opens a usable session.
@@ -142,7 +145,16 @@ pub fn start() {
                     if let Some(scale) = ui_scale {
                         cc.egui_ctx.set_zoom_factor(scale);
                     }
+                    if ipad {
+                        app.session.prefs.edit(|p| {
+                            p.enhanced_controls.rotate_view_with_trackpad = true;
+                        });
+                    }
                     app.set_theme(&cc.egui_ctx, AppTheme::pro());
+                    // Smooth UI transitions (menus, hover, sliders) on iPadOS 60/120 Hz displays.
+                    cc.egui_ctx.all_styles_mut(|s| {
+                        s.animation_time = 0.14;
+                    });
                     if let Some(rs) = cc.wgpu_render_state.clone()
                         && !force_cpu
                     {
@@ -159,12 +171,16 @@ pub fn start() {
                         dropped: Vec::new(),
                         unsaved,
                         served,
+                        served_dirty: Arc::new(AtomicBool::new(false)),
                         database,
                         presets,
                         ui_language: "",
                         actions_revision,
                         prefs_revision: None,
                         find_bindings,
+                        show_perf_hud,
+                        last_frame_ms: 0.0,
+                        smoothed_fps: 0.0,
                     }))
                 }),
             )
@@ -215,33 +231,42 @@ fn listen_for_search(canvas: &web_sys::HtmlCanvasElement, bindings: Rc<Cell<Find
     eframe::WebOptions { should_stop_propagation, ..options }
 }
 
-/// Pen pressure, tilt, twist, coalesced 240 Hz samples and the eraser button from Pointer Events
-/// (eframe forwards none of them for pens) into the app's stylus feed, plus palm rejection while
-/// an Apple Pencil is down and canvas focus restore after a stroke so Magic Keyboard shortcuts keep
-/// working.
+/// Pen pressure, tilt, twist and the eraser button from Pointer Events (eframe forwards none of
+/// them for pens) into the app's stylus feed, plus palm rejection while an Apple Pencil is down
+/// and canvas focus restore after a stroke so Magic Keyboard shortcuts keep working.
+///
+/// Uses passive listeners on high-frequency `pointermove` events so Safari's compositor never
+/// stalls waiting for synchronous JS/WASM on every pointer move; capture + non-passive is limited
+/// to `pointerdown` and `touchstart`/`touchmove` solely for active palm rejection.
 fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::stylus::StylusFeed) {
     use photocraft_ui_egui::stylus::PenSample;
     use wasm_bindgen::closure::Closure;
     let rotation_state = Rc::new(Cell::new(crate::pen_rotation::RotationTracker::default()));
     let pen_active = Rc::new(Cell::new(false));
-    let opts = web_sys::AddEventListenerOptions::new();
-    opts.set_capture(true);
-    opts.set_passive(false);
+    let active_opts = web_sys::AddEventListenerOptions::new();
+    active_opts.set_capture(true);
+    active_opts.set_passive(false);
+    let passive_opts = web_sys::AddEventListenerOptions::new();
+    passive_opts.set_capture(false);
+    passive_opts.set_passive(true);
 
     for kind in ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerleave"] {
         let feed = feed.clone();
         let rotation_state = rotation_state.clone();
         let pen_active = pen_active.clone();
         let canvas = target.clone();
+        let is_capture = kind == "pointerdown";
         let cb = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |e: web_sys::PointerEvent| {
             let ty = e.type_();
             let ptype = e.pointer_type();
             if ptype == "touch" {
-                // Palm rejection: drop resting-palm touch events while Apple Pencil is active.
+                // Palm rejection: drop resting-palm touch start while Apple Pencil is active.
                 if pen_active.get() {
-                    e.stop_immediate_propagation();
-                    if e.cancelable() {
-                        e.prevent_default();
+                    if is_capture {
+                        e.stop_immediate_propagation();
+                        if e.cancelable() {
+                            e.prevent_default();
+                        }
                     }
                     return;
                 }
@@ -251,7 +276,7 @@ fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::sty
                 return;
             }
             if ptype != "pen" {
-                if ty == "pointerdown" || ty == "pointermove" {
+                if ty == "pointerdown" {
                     feed.set(None);
                 }
                 return;
@@ -269,29 +294,6 @@ fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::sty
                 return;
             }
             let pen = e.buttons() != 0 && ty != "pointercancel" && ty != "pointerleave";
-            // Push high-frequency coalesced Apple Pencil samples (up to 240 Hz on iPad) before
-            // the main sample so fast curves stay smooth.
-            if pen
-                && ty == "pointermove"
-                && js_sys::Reflect::has(&e, &"getCoalescedEvents".into()).unwrap_or(false)
-            {
-                let mut tracker = rotation_state.get();
-                for item in e.get_coalesced_events().iter() {
-                    if let Ok(c) = item.dyn_into::<web_sys::PointerEvent>() {
-                        let c_rot = c.twist() as f32;
-                        let c_rot_avail = tracker.observe(c.pointer_id(), c.twist());
-                        feed.set(Some(PenSample {
-                            rotation_available: c_rot_avail,
-                            pressure: c.pressure(),
-                            tilt_x: c.tilt_x() as f32,
-                            tilt_y: c.tilt_y() as f32,
-                            rotation: c_rot,
-                            eraser: c.buttons() & 32 != 0,
-                        }));
-                    }
-                }
-                rotation_state.set(tracker);
-            }
             // The spec requires unsupported twist to be zero. Only a valid nonzero report
             // establishes the current pointer; retain later zero readings until it leaves/ends.
             let rotation = e.twist() as f32;
@@ -314,7 +316,8 @@ fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::sty
                 eraser,
             }));
         });
-        if target.add_event_listener_with_callback_and_add_event_listener_options(kind, cb.as_ref().unchecked_ref(), &opts).is_ok() {
+        let opts = if is_capture { &active_opts } else { &passive_opts };
+        if target.add_event_listener_with_callback_and_add_event_listener_options(kind, cb.as_ref().unchecked_ref(), opts).is_ok() {
             cb.forget();
         }
     }
@@ -331,7 +334,7 @@ fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::sty
                 }
             }
         });
-        if target.add_event_listener_with_callback_and_add_event_listener_options(kind, cb.as_ref().unchecked_ref(), &opts).is_ok() {
+        if target.add_event_listener_with_callback_and_add_event_listener_options(kind, cb.as_ref().unchecked_ref(), &active_opts).is_ok() {
             cb.forget();
         }
     }
@@ -594,6 +597,7 @@ struct WebShell {
     /// Read by the `beforeunload` listener ([`guard_unload`]).
     unsaved: Arc<AtomicBool>,
     served: Served,
+    served_dirty: Arc<AtomicBool>,
     database: Option<web_sys::IdbDatabase>,
     presets: crate::preset_bridge::Bridge,
     actions_revision: u64,
@@ -601,6 +605,10 @@ struct WebShell {
     find_bindings: Rc<Cell<FindBindings>>,
     /// The interface language whose served script font was last asked for.
     ui_language: &'static str,
+    /// Optional `?perf` overlay showing live FPS, UI/composite ms, GPU backend & fallback status.
+    show_perf_hud: bool,
+    last_frame_ms: f64,
+    smoothed_fps: f64,
 }
 
 impl WebShell {
@@ -640,7 +648,7 @@ impl WebShell {
     }
 
     /// Fetches the served families asked for (picked in a font menu, or needed by a layout) and
-    /// installs the files that arrived.
+    /// installs the files that arrived. Fast-paths without locking when nothing was requested or arrived.
     fn serve_fonts(&mut self, ctx: &egui::Context) {
         // The interface language's script font draws its labels (Arabic, Japanese…).
         let ui_language = photocraft_ui_egui::i18n::current().code();
@@ -649,6 +657,9 @@ impl WebShell {
             served_fonts::request_for_languages([ui_language]);
         }
         let requested = served_fonts::take_requests();
+        if requested.is_empty() && !self.served_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let (fetch, arrived) = {
             let mut s = self.served.lock().unwrap_or_else(PoisonError::into_inner);
             let mut fetch = Vec::new();
@@ -663,18 +674,56 @@ impl WebShell {
         };
         for (family, file, integrity) in fetch {
             let served = self.served.clone();
+            let served_dirty = self.served_dirty.clone();
             let ctx = ctx.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 match fetch_bytes(&file, integrity.as_deref()).await {
                     Ok(bytes) => {
                         served.lock().unwrap_or_else(PoisonError::into_inner).arrived.push((family, bytes));
+                        served_dirty.store(true, Ordering::Release);
                         ctx.request_repaint();
                     }
                     Err(e) => log::error!("couldn't fetch served font {file}: {e}"),
                 }
             });
         }
-        served_fonts::install(&mut self.app, ctx, arrived);
+        if !arrived.is_empty() {
+            served_fonts::install(&mut self.app, ctx, arrived);
+        }
+    }
+
+    fn show_perf_overlay(&mut self, ctx: &egui::Context) {
+        let now = photocraft_ui_egui::gpu_canvas::now_ms();
+        if self.last_frame_ms > 0.0 {
+            let dt = (now - self.last_frame_ms).clamp(1.0, 2000.0);
+            let inst_fps = 1000.0 / dt;
+            self.smoothed_fps = if self.smoothed_fps <= 0.0 { inst_fps } else { self.smoothed_fps * 0.85 + inst_fps * 0.15 };
+        }
+        self.last_frame_ms = now;
+        if !self.show_perf_hud {
+            return;
+        }
+        let perf = &self.app.perf;
+        let backend = if perf.gpu_info.backend.is_empty() { "cpu" } else { perf.gpu_info.backend.as_str() };
+        let path = if perf.gpu { "GPU" } else { "CPU" };
+        let fallback = perf.gpu_fallback.as_deref().unwrap_or("none");
+        let text = format!(
+            "{:.0} FPS | UI {:.1}ms (max {:.1}) | Comp {:.1}ms Up {:.1}ms ({}) | {} [{}] | fb: {}",
+            self.smoothed_fps, perf.ui_ms, perf.ui_max_ms, perf.composite_ms, perf.upload_ms, perf.last_refresh, path, backend, fallback
+        );
+        egui::Area::new(egui::Id::new("photocraft_web_perf_hud"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -28.0))
+            .interactable(false)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(16, 18, 22, 210))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(text).monospace().size(11.0).color(egui::Color32::from_rgb(135, 225, 160)));
+                    });
+            });
     }
 }
 
@@ -788,6 +837,7 @@ impl eframe::App for WebShell {
             });
         }
         self.app.ui_frame(ui, frame);
+        self.show_perf_overlay(ui.ctx());
         self.save_presets(ui.ctx());
     }
 }
