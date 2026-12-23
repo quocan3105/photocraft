@@ -149,7 +149,23 @@ pub(super) fn sync_display_scale(app: &PhotocraftApp, ctx: &egui::Context) {
 pub(crate) fn interface_zoom(pref: prefs::UiScale, ctx: &egui::Context) -> f32 {
     let native = ctx.native_pixels_per_point();
     let native_scale = native.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
-    display_scale(pref, native) / native_scale
+    display_scale(pref, native) / native_scale * host_zoom(ctx)
+}
+
+/// The zoom factor the app's shell adds to the interface scale (the Android tablet bar's UI − and UI +); 1 without one.
+#[derive(Clone, Copy)]
+struct HostZoom(f32);
+
+/// Multiplies the interface scale by `zoom` from the next frame on. The runtime sets egui's zoom factor from
+/// [`interface_zoom`] before each frame, so a shell that called `Context::set_zoom_factor` itself would be overruled.
+pub fn set_host_zoom(ctx: &egui::Context, zoom: f32) {
+    if zoom.is_finite() && zoom > 0.0 {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("photocraft-host-zoom"), HostZoom(zoom)));
+    }
+}
+
+fn host_zoom(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp::<HostZoom>(egui::Id::unique("photocraft-host-zoom"))).map_or(1.0, |z| z.0)
 }
 
 /// The one Tooltips switch on the Notifications page (#17388): egui never shows a tooltip whose

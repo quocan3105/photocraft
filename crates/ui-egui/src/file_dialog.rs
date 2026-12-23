@@ -147,7 +147,7 @@ impl PhotocraftApp {
     /// with its reason, neither reaching `then`.
     pub(crate) fn ask_file(&mut self, request: PickRequest, then: impl FnOnce(&mut Self, Picked) -> Result<Value, String> + 'static) -> Result<Value, String> {
         if self.file_dialog.is_some() {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
             if cfg!(target_os = "linux") && self.services.file_panels.is_some() {
                 self.offer_file_dialog_recovery();
             }
@@ -181,13 +181,17 @@ impl PhotocraftApp {
 
     /// Hands `request` to the host's file service.
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
     fn start_pick(&mut self, mut request: PickRequest, then: Then) -> Result<Pending, String> {
         // PLAN: hub-w1's `Framework` has no accessor for the host's `Files`; `Framework::files(&self) -> &dyn Files` (the host's) is assumed.
         // A native picker the app no longer waits for may still be on screen, behind the window, and holds the
         // service's single native slot: a native request would queue behind it and show nothing (#24480).
-        let native_busy = self.framework.files().pending_pick().is_some();
-        if native_busy && self.services.file_panels.is_some() {
-            request.fallback = true;
+        #[cfg(not(target_os = "android"))]
+        {
+            let native_busy = self.framework.files().pending_pick().is_some();
+            if native_busy && self.services.file_panels.is_some() {
+                request.fallback = true;
+            }
         }
         let id = self.framework.files().pick(request.clone());
         Ok(Pending { id, request, recovery: None, then })
@@ -211,7 +215,7 @@ impl PhotocraftApp {
         self.framework.files().take_answer(id)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
     fn offer_file_dialog_recovery(&mut self) {
         let Some(pending) = self.file_dialog.as_mut() else { return };
         let dialogs = &mut self.framework.dialogs;
@@ -704,7 +708,7 @@ impl PhotocraftApp {
     /// input of its own to apply: the panels hold the only state. The Save extension policy comes
     /// from Preferences ▸ File Handling: lowercase an upper-case extension when that is on, and
     /// always add the suggested extension to a bare name (the format follows the extension).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
     pub(crate) fn pump_files(&mut self, parent: &eframe::Frame) {
         let policy = craft::dialogs::service::ExtensionPolicy {
             lowercase: self.session.prefs().file_handling.lowercase_extension,

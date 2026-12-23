@@ -205,7 +205,7 @@ impl PhotocraftApp {
         // answers first, then the dialog's reply is applied once for the pass. The framework's
         // dialog service delivers every reply, the web's async completion included.
         // PLAN: `pump_files` is written by top-w28 (and `Services::files` by dialogs-w59); it does not exist yet.
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
         self.pump_files(frame);
         self.poll_file_dialog();
         // Issue any due `ui.screenshot` now that this pass's state is settled: a queued request

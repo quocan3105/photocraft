@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 15 draws every app under the system bars; in split screen and DeX the interface keeps clear of them. -->
+    <style name="Theme.CraftStudio" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#14181e</item>
+        <item name="android:statusBarColor">#14181e</item>
+        <item name="android:navigationBarColor">#14181e</item>
+        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
+    </style>
+</resources>

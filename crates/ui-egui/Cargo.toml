@@ -59,13 +59,18 @@ unicode-normalization = "0.1"
 web-time = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# `FilePanels::pump_with`: rfd's folder picker and file paths exist on native only. Agents in the
-# open window (`craft::automation::agents`: the link, the launcher's switch, the Agents page) too.
-# RAW Develop's Done moves raws marked for deletion to the system's trash (`platform-trash`).
-craft = { workspace = true, features = ["dialogs", "update", "automation-agents", "platform-trash"] }
+# Agents in the open window (`craft::automation::agents`: the link, the launcher's switch, the
+# Agents page) exist on native only.
+craft = { workspace = true, features = ["automation-agents"] }
 rayon = { workspace = true }
 # Safe native UI-language APIs (Windows/macOS); no subprocess or web dependency.
 sys-locale = "=0.3.2"
+
+# What Android can't build or use: `FilePanels::pump_with` (rfd's panels; the Android app answers
+# file picks through the system document picker), the updater of desktop installs, and the system
+# trash RAW Develop's Done moves raws marked for deletion to (`platform-trash`).
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
+craft = { workspace = true, features = ["dialogs", "update", "platform-trash"] }
 
 # Installed RAM for the GPU memory budget (`gpu_canvas::physical_memory`) and the user's decimal
 # symbol (`i18n::decimal_separator`, a registry read): the safe binding the desktop app already

@@ -4,34 +4,35 @@ use serde_json::Value;
 
 use crate::PhotocraftApp;
 
-/// The update checker's state (desktop); the web build has none.
+/// The update checker's state (desktop); the web build has none, and an Android APK is replaced by
+/// the system's package installer, so it has none either.
 pub(crate) struct Runtime {
     /// The one checker: the startup prompt, the manual check, the installation and the last update's outcome.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
     updater: Option<craft::update::updater::Updater>,
     /// The check-result dialog on the dialog host, while one is open.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
     result_dialog: Option<craft::ui::dialog::DialogId>,
     /// The last update's outcome opened the result window; it opens once, so closing it with `ui.set` stays closed.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
     outcome_announced: bool,
 }
 
 impl Runtime {
     /// Whether this launch can check for updates.
     pub(crate) fn available(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
         {
             self.updater.is_some()
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         {
             false
         }
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 fn stable_updater<T>(identity: Option<crate::os_window::LaunchIdentity>, make: impl FnOnce() -> T) -> Option<T> {
     identity.is_some_and(crate::os_window::stable_services_for).then(make)
 }
@@ -39,20 +40,20 @@ fn stable_updater<T>(identity: Option<crate::os_window::LaunchIdentity>, make: i
 impl Default for Runtime {
     fn default() -> Self {
         Self {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
             updater: stable_updater(crate::os_window::selected_identity(), || {
                 craft::update::updater::Updater::new(&crate::UPDATE_APP, photocraft_engine::build_info::VERSION)
             }),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
             result_dialog: None,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
             outcome_announced: false,
         }
     }
 }
 
 /// Help ▸ Check for Updates: starts a check whose outcome the result window shows.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 pub(crate) fn check(app: &mut PhotocraftApp, _ctx: &egui::Context, _params: Value) -> Result<Value, String> {
     let updater = app.updates_rt.updater.as_mut().ok_or_else(|| {
         if crate::os_window::stable_services_allowed() { "Update checks are not available here" } else { "Nightly updates are managed by ArtCraft Launcher" }
@@ -63,14 +64,14 @@ pub(crate) fn check(app: &mut PhotocraftApp, _ctx: &egui::Context, _params: Valu
 }
 
 /// Update checks need a desktop install.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
 pub(crate) fn check(_app: &mut PhotocraftApp, _ctx: &egui::Context, _params: Value) -> Result<Value, String> {
     Err("Update checks are not available here".into())
 }
 
 /// Once per pass: the check at start when the preference is on (the `Updater` runs it once per
 /// launch), else only the read of the last update's outcome (also once, inside the `Updater`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 pub(crate) fn tick(app: &mut PhotocraftApp) {
     use craft::update::updater::Status;
     let Some(updater) = app.updates_rt.updater.as_mut() else { return };
@@ -85,17 +86,17 @@ pub(crate) fn tick(app: &mut PhotocraftApp) {
     }
 }
 
-/// The web build has no checker.
-#[cfg(target_arch = "wasm32")]
+/// The web and Android builds have no checker.
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
 pub(crate) fn tick(_app: &mut PhotocraftApp) {}
 
-/// The web build has no checker.
-#[cfg(target_arch = "wasm32")]
+/// The web and Android builds have no checker.
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
 pub(crate) fn show(_app: &mut PhotocraftApp, _ctx: &egui::Context) {}
 
 /// Drives the updater's own prompt and the check-result dialog on the framework dialog host. Runs
 /// before `DialogHost::run`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 pub(crate) fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
     use craft::update::stack_dialogs::{CheckChoice, UpdateCheckDialog};
     use craft::update::updater::{Action, Status};
@@ -153,19 +154,19 @@ pub(crate) fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
 }
 
 /// The updater's installation progress or error line, for `ui.inspect`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 pub(crate) fn status_message(app: &PhotocraftApp) -> Option<String> {
     app.updates_rt.updater.as_ref()?.status_message()
 }
 
-/// The web build has no updater, so no message.
-#[cfg(target_arch = "wasm32")]
+/// The web and Android builds have no updater, so no message.
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
 pub(crate) fn status_message(_app: &PhotocraftApp) -> Option<String> {
     None
 }
 
 /// Offers `version` as an available release, as a check at start would, for the snapshot example.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 pub fn preview_release(app: &mut PhotocraftApp, version: &str, url: &str) {
     if app.updates_rt.updater.is_none() {
         // The snapshot harness can offer a synthetic release without enabling live checks.
@@ -199,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
     fn a_ui_harness_has_no_updater_even_with_automatic_checks_on() {
         let mut app = app();
         assert!(app.session.prefs().general.automatically_check_updates);
@@ -209,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
     fn manual_check_works_when_automatic_checks_are_off_and_opens_status() {
         let (started, checks) = mpsc::channel();
         let started = Mutex::new(started);
@@ -262,7 +263,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android")))]
 mod profile_tests {
     use super::*;
     use crate::os_window::LaunchIdentity;

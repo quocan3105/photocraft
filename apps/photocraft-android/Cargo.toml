@@ -1,0 +1,45 @@
+[package]
+name = "photocraft-android"
+description = "PhotoCraft as a native ARM64 Android app for the Galaxy Tab S8 (Vulkan, 120 Hz, S Pen, DeX)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Not `[lints] workspace = true`: the workspace forbids `unsafe_code`, and Android finds the app through one
+# `#[unsafe(no_mangle)]` function (`android_main`, src/lib.rs). There is no other `unsafe` here.
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "deny"
+unreachable = "deny"
+
+[lib]
+name = "photocraft_android"
+crate-type = ["cdylib", "rlib"]
+
+# Only what the parts tested on the host need (the workflow's `test-shell` job).
+[dependencies]
+# `craft::host::Files`, the file service the system document picker answers for.
+craft = { workspace = true }
+egui = { workspace = true }
+log = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+photocraft-codecs = { workspace = true, features = ["heif"] }
+photocraft-doc = { workspace = true }
+photocraft-engine = { workspace = true }
+photocraft-format = { workspace = true }
+photocraft-io = { workspace = true }
+photocraft-raster = { workspace = true }
+photocraft-ui-egui = { workspace = true }
+serde_json = { workspace = true }
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "android-game-activity"] }
+android-activity = { version = "0.6", features = ["game-activity"] }
+# The input pipe (src/input.rs): a non-blocking open and a wait without `unsafe`. Already in Cargo.lock.
+rustix = { version = "=1.1.6", features = ["event", "fs"] }

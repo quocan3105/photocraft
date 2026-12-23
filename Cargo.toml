@@ -280,6 +280,15 @@ opt-level = 0
 lto = "thin"
 codegen-units = 1
 
+# The Android APK (apps/photocraft-android, `.github/workflows/android-apk.yml`).
+[profile.android-release]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+strip = "symbols"
+
 # The browser build (apps/photocraft-web, `data-cargo-profile` in its index.html). Hosts cap the
 # size of a single file (Cloudflare Pages/Workers: 25 MiB), and the wasm is downloaded on every
 # visit, so this profile optimizes for size: opt-level "z" for PhotoCraft's own crates,

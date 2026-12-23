@@ -1,0 +1,6 @@
+/.gradle/
+/build/
+/app/build/
+# Built by cargo-ndk.
+/app/src/main/jniLibs/
+/local.properties
