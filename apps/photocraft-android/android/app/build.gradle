@@ -56,6 +56,9 @@ android {
 }
 
 dependencies {
+    // games-activity asks for kotlin-stdlib-jdk7/jdk8 1.6.21, whose classes kotlin-stdlib 1.8.22 holds itself: one version of
+    // all three, where the other two are empty.
+    implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22')
     implementation 'androidx.appcompat:appcompat:1.7.0'
     implementation 'androidx.core:core:1.15.0'
     // The version android-activity 0.6.1 is built against. Its native side is compiled into the Rust library, so prefab

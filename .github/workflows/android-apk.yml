@@ -102,9 +102,10 @@ jobs:
             echo "ANDROID_NDK_ROOT=$sdk/ndk/27.2.12479018"
           } >> "$GITHUB_ENV"
 
-      # Seconds, not the half hour of the Rust build: an error in MainActivity shows first.
-      - name: Compile the Java side
-        run: gradle -p apps/photocraft-android/android :app:compileReleaseJavaWithJavac --no-daemon
+      # Everything but the library, before the long Rust build: a mistake on this side shows in a minute. The signed APK is
+      # assembled again below.
+      - name: Assemble the APK without the library
+        run: gradle -p apps/photocraft-android/android assembleRelease --no-daemon
 
       - name: Install Rust toolchain (aarch64-linux-android)
         uses: dtolnay/rust-toolchain@master
@@ -161,6 +162,7 @@ jobs:
           mkdir -p dist
           cp apps/photocraft-android/android/app/build/outputs/apk/release/app-release.apk dist/PhotoCraft-TabS8-arm64.apk
           ls -lh dist/PhotoCraft-TabS8-arm64.apk
+          unzip -l dist/PhotoCraft-TabS8-arm64.apk | grep -F lib/arm64-v8a/libphotocraft_android.so
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --min-sdk-version 31 --print-certs dist/PhotoCraft-TabS8-arm64.apk
           "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging dist/PhotoCraft-TabS8-arm64.apk | grep -E "^(package|application-label:|native-code|launchable-activity|sdkVersion|targetSdkVersion)"
 
