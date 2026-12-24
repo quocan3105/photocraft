@@ -39,6 +39,8 @@ pub(crate) struct Bar {
     pub(crate) size: u32,
     pub(crate) fps: bool,
     folded: bool,
+    /// Whether the bar is unfolded where no document is open. It starts folded there: the home screen's title is behind it.
+    unfolded_home: bool,
 }
 
 /// `at`, moved as little as a bar of `size` needs to be inside `canvas`.
@@ -55,7 +57,7 @@ impl Bar {
         let number = |i: usize| saved.get("at").and_then(|at| at.get(i)).and_then(serde_json::Value::as_f64).map(|n| n as f32);
         let at = number(0).zip(number(1)).map_or(Vec2::splat(MARGIN), |(x, y)| vec2(x, y));
         let size = saved.get("size").and_then(serde_json::Value::as_u64).and_then(|size| u32::try_from(size).ok()).unwrap_or(100);
-        Self { at, size: size.clamp(*SIZES.start(), *SIZES.end()), fps: flag("fps"), folded: flag("folded"), file }
+        Self { at, size: size.clamp(*SIZES.start(), *SIZES.end()), fps: flag("fps"), folded: flag("folded"), unfolded_home: false, file }
     }
 
     fn save(&self) {
@@ -71,6 +73,9 @@ impl Bar {
         let drawn = AreaState::load(ctx, id).and_then(|state| state.size);
         // The place asked for stays as it is while the canvas is too small for it.
         let at = drawn.map_or(self.at, |size| kept_inside(self.at, size, canvas));
+        let home = view.is_none();
+        self.unfolded_home &= home;
+        let folded = if home { !self.unfolded_home } else { self.folded };
         let mut pressed = None;
         let area = Area::new(id).order(Order::Foreground).fixed_pos(canvas.left_top() + at).constrain_to(canvas);
         let bar = area.show(ctx, |ui| {
@@ -88,17 +93,21 @@ impl Bar {
                         self.at = at;
                         self.save();
                     }
-                    if Button::new(if self.folded { "›" } else { "‹" }).named("Thu gọn hoặc mở rộng thanh").show(ui).clicked() {
-                        self.folded = !self.folded;
-                        self.save();
+                    if Button::new(if folded { "›" } else { "‹" }).named("Thu gọn hoặc mở rộng thanh").show(ui).clicked() {
+                        if home {
+                            self.unfolded_home = folded;
+                        } else {
+                            self.folded = !folded;
+                            self.save();
+                        }
                     }
-                    if !self.folded {
+                    if !folded {
                         pressed = self.buttons(ui, lock, view);
                     }
                 });
             });
         });
-        if !self.folded {
+        if !folded {
             lock.angle_popup(ctx, canvas, bar.response.rect, view);
         }
         pressed
@@ -263,13 +272,17 @@ mod tests {
         Bar::load(std::env::temp_dir().join(format!("tablet-bar-test-{}-{:?}.json", std::process::id(), std::thread::current().id())))
     }
 
-    /// Where the bar is after a frame for each of `events`, over `canvas`.
+    /// Where the bar is after a frame for each of `events`, over `canvas` with a document in it.
     fn drawn(ctx: &Context, bar: &mut Bar, canvas: Rect, events: &[Vec<egui::Event>]) -> Rect {
+        drawn_over(ctx, bar, canvas, Some(Placement { rotation: 0.0, zoom: 1.0, center: [0.0, 0.0] }), events)
+    }
+
+    fn drawn_over(ctx: &Context, bar: &mut Bar, canvas: Rect, view: Option<Placement>, events: &[Vec<egui::Event>]) -> Rect {
         let mut lock = ViewportLock::default();
         for events in events {
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)), events: events.clone(), ..Default::default() };
             let mut out = ctx.run_ui(raw, |ui| {
-                bar.show(ui.ctx(), canvas, &mut lock, None);
+                bar.show(ui.ctx(), canvas, &mut lock, view);
             });
             out.textures_delta.clear();
         }
@@ -292,6 +305,22 @@ mod tests {
         assert!(narrow.contains_rect(rows) && rows.height() > row.height(), "{rows:?}");
         // And back.
         assert_eq!(drawn(&ctx, &mut bar(), wide, &still(4)).size(), row.size());
+    }
+
+    #[test]
+    fn the_bar_leaves_the_home_screen_free_until_it_is_unfolded() {
+        let canvas = Rect::from_min_max(pos2(50.0, 60.0), pos2(850.0, 700.0));
+        let (ctx, mut bar) = (Context::default(), bar());
+        let home = drawn_over(&ctx, &mut bar, canvas, None, &still(3));
+        let arrow = pos2(home.right() - 12.0, home.center().y);
+        let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+        let press = |pressed| egui::Event::PointerButton { pos: arrow, button, pressed, modifiers };
+        let tap = vec![vec![egui::Event::PointerMoved(arrow)], vec![press(true)], vec![press(false)], vec![], vec![]];
+        let unfolded = drawn_over(&ctx, &mut bar, canvas, None, &tap);
+        assert!(unfolded.width() > 2.0 * home.width(), "{home:?} {unfolded:?}");
+        // A document's bar is unfolded of itself, and leaves the home screen's as it was at first.
+        assert!(drawn(&ctx, &mut bar, canvas, &still(3)).width() > 2.0 * home.width());
+        assert_eq!(drawn_over(&ctx, &mut bar, canvas, None, &still(3)), home);
     }
 
     #[test]

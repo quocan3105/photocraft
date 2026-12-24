@@ -12,9 +12,10 @@ pub(crate) use held::Cores;
 
 #[cfg(target_os = "android")]
 mod held {
+    use std::collections::BTreeSet;
     use std::time::{Duration, Instant};
 
-    use rustix::process::setpriority_process;
+    use rustix::process::{getpriority_process, setpriority_process};
     use rustix::thread::{CpuSet, Pid, gettid, sched_getaffinity, sched_setaffinity};
 
     /// The priority Android gives the thread that draws an app's window.
@@ -26,7 +27,14 @@ mod held {
         fast: CpuSet,
         /// Every core the app may run on, which its other threads keep.
         all: CpuSet,
+        /// The threads that need nothing more: those from before the claim, and those `tick` has looked at.
+        known: BTreeSet<i32>,
         looked: Instant,
+    }
+
+    fn threads() -> BTreeSet<i32> {
+        let Ok(threads) = std::fs::read_dir("/proc/self/task") else { return BTreeSet::new() };
+        threads.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok()).collect()
     }
 
     impl Cores {
@@ -44,7 +52,7 @@ mod held {
             }
             let mut fast = CpuSet::new();
             cores.iter().for_each(|&core| fast.set(core));
-            let claimed = Self { thread: gettid(), fast, all, looked: Instant::now() };
+            let claimed = Self { thread: gettid(), fast, all, known: threads(), looked: Instant::now() };
             match claimed.hold() {
                 Ok(()) => log::info!("the interface runs on cores {cores:?} of {speeds:?} (number, kHz)"),
                 Err(error) => log::warn!("the interface runs on any core: {error}"),
@@ -59,7 +67,7 @@ mod held {
 
         /// Once a second, while frames are drawn: claims the cores again, which Android forgets when the app leaves the
         /// screen, and gives the threads the interface has started since, which begin with its cores and priority, every
-        /// core and the usual priority.
+        /// core and the usual priority. Android may have given them the cores by then, but not the priority.
         pub(crate) fn tick(&mut self, now: Instant) {
             if now.duration_since(self.looked) < Duration::from_secs(1) {
                 return;
@@ -68,14 +76,17 @@ mod held {
             if self.hold().is_err() {
                 return;
             }
-            let Ok(threads) = std::fs::read_dir("/proc/self/task") else { return };
-            let threads = threads.filter_map(|entry| Pid::from_raw(entry.ok()?.file_name().to_str()?.parse().ok()?));
-            for thread in threads.filter(|&thread| thread != self.thread) {
+            let threads = threads();
+            for thread in threads.difference(&self.known).filter_map(|&thread| Pid::from_raw(thread)) {
+                // A thread that has ended meanwhile needs neither.
                 if sched_getaffinity(Some(thread)).is_ok_and(|cores| cores == self.fast) {
-                    // A thread that has ended meanwhile needs neither.
-                    let _ = sched_setaffinity(Some(thread), &self.all).and_then(|()| setpriority_process(Some(thread), 0));
+                    let _ = sched_setaffinity(Some(thread), &self.all);
+                }
+                if getpriority_process(Some(thread)).is_ok_and(|priority| priority == AHEAD) {
+                    let _ = setpriority_process(Some(thread), 0);
                 }
             }
+            self.known = threads;
         }
     }
 }
