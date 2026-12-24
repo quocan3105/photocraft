@@ -4,8 +4,9 @@
 # repository's workflow runs.
 #
 # A push whose commit message holds [bench] tests the crates the branch changes and times the app on an ARM64 machine instead
-# (apps/vectorcraft-tablet-bench), and one with [train] runs it as an Android program there, to record which code runs often, for the compiler. [profile] shows
-# where the time of the last timed bench goes, and [test] only tests the crates.
+# (apps/vectorcraft-tablet-bench), and one with [train] builds that program for the tablet: as the APK, without its recording of
+# which code runs often, and with the counters that make one. [profile] shows where the time of the last timed bench goes, and
+# [test] only tests the crates.
 name: VectorCraft Tab S8 APK Build
 
 on:
@@ -421,8 +422,9 @@ jobs:
           path: profiles/
           retention-days: 7
 
-  # The bench as an Android program: as the APK's code is compiled, and once more with counters. Cargo names each crate's
-  # functions after its features and profile, so both are the APK's: only the flags differ.
+  # The bench as an Android program, to run on the tablet: compiled as the APK's code, without its recording, and with the
+  # counters that make one. Cargo names each crate's functions after its features and profile, so all three are the APK's:
+  # only the flags differ.
   android-bench:
     if: ${{ contains(github.event.head_commit.message, '[train]') }}
     runs-on: ubuntu-latest
@@ -431,6 +433,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - variant: trained
+            flags: "-Cprofile-use=/tmp/trained.profdata"
           - variant: plain
             flags: ""
           - variant: counting
@@ -493,12 +497,10 @@ jobs:
           limit=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) * 1024 - 2 * 1024 * 1024 * 1024 ))
           group=/sys/fs/cgroup/craft-build
           sudo mkdir -p "$group" && echo "$limit" | sudo tee "$group/memory.max" && echo $$ | sudo tee "$group/cgroup.procs" >/dev/null || echo "::warning::No memory limit for the compiler."
+          xz -dc apps/vectorcraft-tablet-bench/trained.profdata.xz > /tmp/trained.profdata
           cargo ndk -t arm64-v8a --platform 31 build -p vectorcraft-android -p vectorcraft-tablet-bench --bin vectorcraft-tablet-bench --profile android-release
           mkdir -p out
           cp target/aarch64-linux-android/android-release/vectorcraft-tablet-bench "out/vectorcraft-tablet-bench-${{ matrix.variant }}"
-          # For a machine that has Android's C library but not its other system libraries: the NDK's, whose functions do nothing.
-          mkdir -p out/stubs
-          cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/31/"{libandroid,liblog}.so out/stubs/
           ls -lh out
           readelf --dynamic --wide "out/vectorcraft-tablet-bench-${{ matrix.variant }}" | grep NEEDED
       - name: Keep the bench
@@ -507,43 +509,3 @@ jobs:
           name: vectorcraft-tablet-bench-${{ matrix.variant }}
           path: out/
           retention-days: 14
-
-  train:
-    needs: android-bench
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
-    steps:
-      - name: Get the bench that counts
-        uses: actions/download-artifact@v4
-        with:
-          name: vectorcraft-tablet-bench-counting
-          path: train
-      - name: Install Rust's profile tool
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.0"
-          components: llvm-tools
-      # Android's program loader and C library, in the image Termux makes to test its packages.
-      - name: Run it with Android's C library
-        run: |
-          set -euo pipefail
-          chmod -R a+rwX train && chmod a+x train/vectorcraft-tablet-bench-counting && mkdir -m 777 train/profiles
-          docker run --rm --privileged --user 0 -v "$PWD/train:/train" --entrypoint /system/bin/sh termux/termux-docker:aarch64 -c '
-            ls /system/lib64
-            cd /train
-            export LD_LIBRARY_PATH=/system/lib64:/train/stubs HOME=/train TMPDIR=/train LLVM_PROFILE_FILE=/train/profiles/%p.profraw
-            ./vectorcraft-tablet-bench-counting --seconds 3'
-          ls -l train/profiles
-      - name: Merge the counters
-        run: |
-          set -euo pipefail
-          tool=$(find "$(rustc --print sysroot)" -name llvm-profdata | head -n 1)
-          "$tool" merge -o vectorcraft.profdata train/profiles/*.profraw
-          "$tool" show --topn=40 vectorcraft.profdata | cut -c1-200
-          ls -l vectorcraft.profdata
-      - name: Keep the profile
-        uses: actions/upload-artifact@v4
-        with:
-          name: vectorcraft-profdata
-          path: vectorcraft.profdata
-          retention-days: 90
