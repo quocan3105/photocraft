@@ -312,7 +312,15 @@ jobs:
         with:
           key: vectorcraft-crates-${{ matrix.name }}
           cache-on-failure: true
+      # Many of the interface's tests use the fonts VectorCraft ships; built in, they are there where the tests run.
+      - name: Check out craft-fonts
+        if: ${{ matrix.name == 'ui' }}
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       - name: Check the crates
+        env:
+          VECTORCRAFT_EMBED_FONTS: ${{ matrix.name == 'ui' && '1' || '' }}
         run: ${{ matrix.run }}
       - name: Keep the interface's tests
         if: ${{ matrix.name == 'ui' }}
