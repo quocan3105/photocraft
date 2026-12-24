@@ -284,7 +284,7 @@ jobs:
           - name: doc
             run: cargo nextest run -p vectorcraft-doc --no-fail-fast
           - name: ui
-            run: "cargo nextest run -p vectorcraft-ui-egui --lib --no-fail-fast -- app:: canvas::tests chrome:: dock:: panels::properties panels::transform tests::"
+            run: cargo nextest archive -p vectorcraft-ui-egui --lib --archive-file ui-tests.tar.zst
     name: test-crates (${{ matrix.name }})
     env:
       CARGO_TERM_COLOR: never
@@ -314,6 +314,46 @@ jobs:
           cache-on-failure: true
       - name: Check the crates
         run: ${{ matrix.run }}
+      - name: Keep the interface's tests
+        if: ${{ matrix.name == 'ui' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-tests
+          path: ui-tests.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+  # The interface's tests, built once above and run side by side. Some compare pictures, which Mesa's software Vulkan draws.
+  test-ui:
+    needs: test-crates
+    if: ${{ !cancelled() && (contains(github.event.head_commit.message, '[bench]') || contains(github.event.head_commit.message, '[test]')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6]
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check out VectorCraft
+        uses: actions/checkout@v4
+        with:
+          repository: quocan3105/vectorcraft
+          ref: android-tab-s8
+          persist-credentials: false
+      - name: Install Mesa's software Vulkan
+        run: sudo apt-get update -q >/dev/null && sudo apt-get install -yq mesa-vulkan-drivers libvulkan1 >/dev/null
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Get the tests
+        uses: actions/download-artifact@v4
+        with:
+          name: ui-tests
+      - name: Run a sixth of them
+        run: "cargo nextest run --archive-file ui-tests.tar.zst --partition count:${{ matrix.part }}/6 --no-fail-fast -- app:: canvas::tests chrome:: dock:: panels::properties panels::transform tests::"
 
   # What a frame costs and where its time goes: the window without a screen, on the CPU family the tablet has.
   bench:
