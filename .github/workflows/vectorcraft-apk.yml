@@ -6,7 +6,7 @@
 # A push whose commit message holds [bench] tests the crates the branch changes and times the app on an ARM64 machine instead
 # (apps/vectorcraft-tablet-bench), and one with [train] builds that program for the tablet: as the APK, without its recording of
 # which code runs often, and with the counters that make one. [profile] shows where the time of the last timed bench goes, and
-# [test] only tests the crates.
+# [test] only tests the crates. An APK build runs to its end when another starts.
 name: VectorCraft Tab S8 APK Build
 
 on:
@@ -22,7 +22,7 @@ concurrency:
     vectorcraft-${{ contains(github.event.head_commit.message, '[bench]') && 'bench'
     || contains(github.event.head_commit.message, '[train]') && 'train'
     || contains(github.event.head_commit.message, '[profile]') && 'profile'
-    || contains(github.event.head_commit.message, '[test]') && 'test' || 'build' }}-${{ github.ref }}
+    || contains(github.event.head_commit.message, '[test]') && 'test' || github.run_id }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -201,6 +201,10 @@ jobs:
         run: |
           set -euo pipefail
           export VECTORCRAFT_BUILD_SHA="$SOURCE_SHA"
+          # Which code runs often on the tablet, recorded there (apps/vectorcraft-tablet-bench/src/main.rs says how): the compiler
+          # keeps that code together and spends its inlining on it. A function changed since is compiled as without it.
+          xz -dc apps/vectorcraft-tablet-bench/trained.profdata.xz > "$RUNNER_TEMP/trained.profdata"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="$CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS -C profile-use=$RUNNER_TEMP/trained.profdata"
           # The compiler gets all but 2 GB of the memory: short of it, this step fails with its log and cache kept, instead of
           # the runner being lost with both.
           limit=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) * 1024 - 2 * 1024 * 1024 * 1024 ))
@@ -217,9 +221,10 @@ jobs:
           ) &
           watch=$!
           trap 'kill "$watch" 2>/dev/null || true' EXIT
+          # With the bench's package, as the recording was built: Cargo names functions after the features the two enable together.
           cargo ndk -t arm64-v8a --platform 31 \
             -o apps/vectorcraft-android/android/app/src/main/jniLibs \
-            build -p vectorcraft-android --profile android-release
+            build -p vectorcraft-android -p vectorcraft-tablet-bench --lib --profile android-release
           library=apps/vectorcraft-android/android/app/src/main/jniLibs/arm64-v8a/libvectorcraft_android.so
           ls -lh "$library"
           # What Android and GameActivity look up by name.
