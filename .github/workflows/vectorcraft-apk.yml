@@ -5,7 +5,7 @@
 #
 # A push whose commit message holds [bench] tests the crates the branch changes and times the app on an ARM64 machine instead
 # (apps/vectorcraft-tablet-bench), and one with [train] runs it as an Android program there, to record which code runs often, for the compiler. [profile] shows
-# where the time of the last timed bench goes.
+# where the time of the last timed bench goes, and [test] only tests the crates.
 name: VectorCraft Tab S8 APK Build
 
 on:
@@ -20,13 +20,14 @@ concurrency:
   group: >-
     vectorcraft-${{ contains(github.event.head_commit.message, '[bench]') && 'bench'
     || contains(github.event.head_commit.message, '[train]') && 'train'
-    || contains(github.event.head_commit.message, '[profile]') && 'profile' || 'build' }}-${{ github.ref }}
+    || contains(github.event.head_commit.message, '[profile]') && 'profile'
+    || contains(github.event.head_commit.message, '[test]') && 'test' || 'build' }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   # The file bridge, the input pipe's messages and the viewport lock, on the host: no Android needed.
   test-shell:
-    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') && !contains(github.event.head_commit.message, '[profile]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[test]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -58,7 +59,7 @@ jobs:
 
   # Every compile error of the Android build at once, long before the optimised build ends.
   check-android:
-    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') && !contains(github.event.head_commit.message, '[profile]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[test]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -98,7 +99,7 @@ jobs:
         run: cargo ndk -t arm64-v8a --platform 31 check -p vectorcraft-android --keep-going
 
   build-apk:
-    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') && !contains(github.event.head_commit.message, '[profile]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[test]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
@@ -260,9 +261,9 @@ jobs:
           path: dist/
           retention-days: 30
 
-  # The shared crates the branch changes, as VectorCraft's own CI checks them.
+  # The shared crates the branch changes, each test in a process of its own as VectorCraft's CI runs them.
   test-crates:
-    if: ${{ contains(github.event.head_commit.message, '[bench]') }}
+    if: ${{ contains(github.event.head_commit.message, '[bench]') || contains(github.event.head_commit.message, '[test]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -272,12 +273,12 @@ jobs:
           - name: lint
             run: |
               cargo fmt -p vectorcraft-doc -p vectorcraft-ui-egui -p vectorcraft-tablet-bench -p vectorcraft-android -- --check || failed=1
-              cargo clippy -p vectorcraft-doc -p vectorcraft-ui-egui -p vectorcraft-tablet-bench -p vectorcraft-android --all-targets -- -D warnings || failed=1
+              cargo clippy --keep-going -p vectorcraft-doc -p vectorcraft-ui-egui -p vectorcraft-tablet-bench -p vectorcraft-android --all-targets -- -D warnings || failed=1
               exit "${failed:-0}"
           - name: doc
-            run: cargo test -p vectorcraft-doc
+            run: cargo nextest run -p vectorcraft-doc --no-fail-fast
           - name: ui
-            run: "cargo test -p vectorcraft-ui-egui --lib -- app:: canvas::tests chrome:: dock:: panels::properties panels::transform tests::"
+            run: "cargo nextest run -p vectorcraft-ui-egui --lib --no-fail-fast -- app:: canvas::tests chrome:: dock:: panels::properties panels::transform tests::"
     name: test-crates (${{ matrix.name }})
     env:
       CARGO_TERM_COLOR: never
@@ -296,6 +297,10 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: rustfmt, clippy
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
