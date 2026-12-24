@@ -2,6 +2,8 @@
 # (since 2026-12-23). The source is that repository's branch android-tab-s8, whose own `android-apk.yml` this follows: running
 # this again builds its newest commit. It publishes nothing: the APK is this run's artifact. Remove it once that
 # repository's workflow runs.
+#
+# A push whose commit message holds [bench] times the app on an ARM64 machine instead (apps/vectorcraft-tablet-bench).
 name: VectorCraft Tab S8 APK Build
 
 on:
@@ -19,6 +21,7 @@ concurrency:
 jobs:
   # The file bridge, the input pipe's messages and the viewport lock, on the host: no Android needed.
   test-shell:
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -47,6 +50,7 @@ jobs:
 
   # Every compile error of the Android build at once, long before the optimised build ends.
   check-android:
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -86,6 +90,7 @@ jobs:
         run: cargo ndk -t arm64-v8a --platform 31 check -p vectorcraft-android --keep-going
 
   build-apk:
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
@@ -242,3 +247,86 @@ jobs:
           name: VectorCraft-TabS8-arm64
           path: dist/
           retention-days: 30
+
+  # What a frame costs and where its time goes: the window without a screen, on the CPU family the tablet has.
+  bench:
+    if: ${{ contains(github.event.head_commit.message, '[bench]') }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      # The APK's profile, with names for the profiler and in less time.
+      CARGO_PROFILE_ANDROID_RELEASE_DEBUG: line-tables-only
+      CARGO_PROFILE_ANDROID_RELEASE_STRIP: none
+      CARGO_PROFILE_ANDROID_RELEASE_CODEGEN_UNITS: "16"
+      RUSTFLAGS: "-C target-feature=+neon,+fp16,+dotprod,+lse,+rcpc -C force-frame-pointers=yes"
+    steps:
+      - name: Check out VectorCraft
+        uses: actions/checkout@v4
+        with:
+          repository: quocan3105/vectorcraft
+          ref: android-tab-s8
+          persist-credentials: false
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - name: Install the profiler and the allocators
+        run: |
+          sudo fallocate -l 12G /craft-swap && sudo chmod 600 /craft-swap && sudo mkswap /craft-swap >/dev/null && sudo swapon /craft-swap
+          sudo apt-get update -q >/dev/null
+          sudo apt-get install -yq "linux-tools-$(uname -r)" linux-tools-common libmimalloc2.0 libclang-rt-18-dev >/dev/null || sudo apt-get install -yq linux-tools-azure libmimalloc2.0 libclang-rt-18-dev >/dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          lscpu | head -30
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: vectorcraft-tablet-bench
+          cache-on-failure: true
+      - name: Build the bench
+        env:
+          VECTORCRAFT_EMBED_FONTS: "1"
+        run: |
+          cargo build -p vectorcraft-tablet-bench --profile android-release
+          ls -lh target/android-release/vectorcraft-tablet-bench
+          size -A target/android-release/vectorcraft-tablet-bench | grep -E "text|rodata|eh_frame|data"
+      - name: Keep the bench
+        uses: actions/upload-artifact@v4
+        with:
+          name: vectorcraft-tablet-bench
+          path: target/android-release/vectorcraft-tablet-bench
+          retention-days: 7
+      - name: Time it
+        run: |
+          bench=target/android-release/vectorcraft-tablet-bench
+          scudo=$(find /usr/lib -name 'libclang_rt.scudo_standalone*aarch64*.so' | head -n 1)
+          mimalloc=$(find /usr/lib -name 'libmimalloc.so*' | head -n 1)
+          echo "scudo: $scudo, mimalloc: $mimalloc"
+          for round in 1 2; do
+            echo "== glibc"; "$bench"
+            # Android's allocator, and the one to put in its place.
+            [ -n "$scudo" ] && { echo "== scudo"; LD_PRELOAD="$scudo" "$bench"; }
+            [ -n "$mimalloc" ] && { echo "== mimalloc"; LD_PRELOAD="$mimalloc" "$bench"; }
+          done
+      - name: Profile it
+        run: |
+          bench=target/android-release/vectorcraft-tablet-bench
+          mkdir -p profiles
+          for scenario in home/still light/still light/hover light/draw light/pan heavy/pan heavy/draw; do
+            name=${scenario//\//-}
+            perf record -q -F 1999 --call-graph fp -o perf.data "$bench" --only "$scenario" --seconds 8 || continue
+            perf report -i perf.data --no-children -g none --percent-limit 0.3 --sort comm,symbol 2>/dev/null | grep -v '^#' | grep -v '^$' > "profiles/$name-self.txt"
+            perf report -i perf.data --children -g none --percent-limit 0.8 --sort symbol 2>/dev/null | grep -v '^#' | grep -v '^$' > "profiles/$name-inclusive.txt"
+            echo "== $scenario"; head -n 25 "profiles/$name-self.txt" | cut -c1-200
+          done
+      - name: Keep the profiles
+        uses: actions/upload-artifact@v4
+        with:
+          name: profiles
+          path: profiles/
+          retention-days: 7
