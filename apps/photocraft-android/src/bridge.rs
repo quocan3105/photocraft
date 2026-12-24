@@ -101,6 +101,7 @@ impl TabletFiles {
 
     /// Asks for the system picker, to open files as documents ([`Self::collect`] returns them). Used by the tablet bar,
     /// whose files belong to no request of the app.
+    #[cfg(target_os = "android")]
     pub(crate) fn open_documents(&self) {
         if self.picking() {
             return;
@@ -112,6 +113,7 @@ impl TabletFiles {
     }
 
     /// Whether a system picker of this service has yet to answer.
+    #[cfg(target_os = "android")]
     pub(crate) fn picking(&self) -> bool {
         self.state().shown
     }
@@ -220,6 +222,7 @@ impl TabletFiles {
     }
 
     /// Opens `url` in the browser.
+    #[cfg(target_os = "android")]
     pub(crate) fn open_url(&self, url: &str) -> Result<(), String> {
         if url.contains('\n') {
             return Err("not a link".into());

@@ -70,15 +70,15 @@ impl ViewportLock {
         }
     }
 
-    /// The angle popup, over the bar, or under it where `canvas` has no room over it.
+    /// The angle popup, under the bar, or over it where `canvas` has no room under it.
     pub(crate) fn angle_popup(&mut self, ctx: &egui::Context, canvas: egui::Rect, bar: egui::Rect, now: Option<Placement>) {
         if !self.popup {
             return;
         }
-        let (pivot, corner) = if bar.top() - canvas.top() > 130.0 {
-            (egui::Align2::LEFT_BOTTOM, bar.left_top() - egui::vec2(0.0, 6.0))
-        } else {
+        let (pivot, corner) = if canvas.bottom() - bar.bottom() > 130.0 {
             (egui::Align2::LEFT_TOP, bar.left_bottom() + egui::vec2(0.0, 6.0))
+        } else {
+            (egui::Align2::LEFT_BOTTOM, bar.left_top() - egui::vec2(0.0, 6.0))
         };
         let area = egui::Area::new(egui::Id::unique("tablet_bar_angle")).pivot(pivot).fixed_pos(corner).constrain_to(canvas);
         area.order(egui::Order::Foreground).show(ctx, |ui| {

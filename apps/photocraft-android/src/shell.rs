@@ -179,11 +179,7 @@ impl Shell {
     fn canvas(&self, ctx: &egui::Context) -> egui::Rect {
         let window = ctx.content_rect();
         let canvas = self.app.last_canvas_rect;
-        if self.app.session.active_index().is_some() && canvas.is_positive() {
-            canvas
-        } else {
-            window.with_max_y(window.bottom() - 30.0)
-        }
+        if self.app.session.active_index().is_some() && canvas.is_positive() { canvas } else { window.with_max_y(window.bottom() - 30.0) }
     }
 
     fn show_bar(&mut self, ctx: &egui::Context, view: Option<Placement>) {

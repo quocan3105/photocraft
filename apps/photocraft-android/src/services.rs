@@ -119,9 +119,7 @@ pub(crate) fn services(private: &Path, files: &Arc<TabletFiles>) -> Services {
         files: Some(files.clone()),
         import: Some(Box::new(|name: &str, bytes: &[u8], options: &photocraft_io::ImportOptions| {
             guard("Open", || {
-                photocraft_io::import_with_options(name, bytes, options)
-                    .map(|result| (result.document, result.warnings))
-                    .map_err(|error| error.to_string())
+                photocraft_io::import_with_options(name, bytes, options).map(|result| (result.document, result.warnings)).map_err(|error| error.to_string())
             })
         })),
         export: Some(Box::new(|doc: &Document, path: &str, settings: &ExportSettings| {

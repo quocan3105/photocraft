@@ -4,7 +4,7 @@
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
-use egui::{Align2, Area, AreaState, Color32, Context, FontId, Id, Order, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use egui::{Area, AreaState, Color32, Context, FontId, Id, Order, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::viewport_lock::{Placement, ViewportLock};
 
@@ -33,7 +33,7 @@ pub(crate) enum Pressed {
 /// What the bar remembers from one run to the next, in `tablet-bar.json`.
 pub(crate) struct Bar {
     file: PathBuf,
-    /// The bar's bottom left corner, from the canvas's.
+    /// The bar's top left corner, from the canvas's: that corner is free, as the app's own floating controls are at the bottom.
     at: Vec2,
     /// The interface size in percent.
     pub(crate) size: u32,
@@ -44,8 +44,8 @@ pub(crate) struct Bar {
 /// `at`, moved as little as a bar of `size` needs to be inside `canvas`.
 fn kept_inside(at: Vec2, size: Vec2, canvas: Rect) -> Vec2 {
     let right = (canvas.width() - size.x - MARGIN).max(MARGIN);
-    let top = (canvas.height() - size.y - MARGIN).max(MARGIN);
-    vec2(at.x.clamp(MARGIN, right), at.y.clamp(-top, -MARGIN))
+    let bottom = (canvas.height() - size.y - MARGIN).max(MARGIN);
+    vec2(at.x.clamp(MARGIN, right), at.y.clamp(MARGIN, bottom))
 }
 
 impl Bar {
@@ -53,7 +53,7 @@ impl Bar {
         let saved = std::fs::read_to_string(&file).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()).unwrap_or_default();
         let flag = |name: &str| saved.get(name).and_then(serde_json::Value::as_bool).unwrap_or(false);
         let number = |i: usize| saved.get("at").and_then(|at| at.get(i)).and_then(serde_json::Value::as_f64).map(|n| n as f32);
-        let at = number(0).zip(number(1)).map_or(vec2(MARGIN, -MARGIN), |(x, y)| vec2(x, y));
+        let at = number(0).zip(number(1)).map_or(Vec2::splat(MARGIN), |(x, y)| vec2(x, y));
         let size = saved.get("size").and_then(serde_json::Value::as_u64).and_then(|size| u32::try_from(size).ok()).unwrap_or(100);
         Self { at, size: size.clamp(*SIZES.start(), *SIZES.end()), fps: flag("fps"), folded: flag("folded"), file }
     }
@@ -72,7 +72,7 @@ impl Bar {
         // The place asked for stays as it is while the canvas is too small for it.
         let at = drawn.map_or(self.at, |size| kept_inside(self.at, size, canvas));
         let mut pressed = None;
-        let area = Area::new(id).order(Order::Foreground).pivot(Align2::LEFT_BOTTOM).fixed_pos(canvas.left_bottom() + at).constrain_to(canvas);
+        let area = Area::new(id).order(Order::Foreground).fixed_pos(canvas.left_top() + at).constrain_to(canvas);
         let bar = area.show(ctx, |ui| {
             // Rows of buttons where the canvas is narrower than the bar. The area alone would keep the last frame's width.
             ui.set_max_width((canvas.width() - 2.0 * MARGIN).max(60.0));
@@ -133,7 +133,7 @@ impl Bar {
     #[cfg(target_os = "android")]
     pub(crate) fn show_fps(&self, ctx: &Context, canvas: Rect, text: String) {
         let corner = canvas.right_bottom() - Vec2::splat(MARGIN);
-        let area = Area::new(Id::unique("tablet_bar_fps")).pivot(Align2::RIGHT_BOTTOM).fixed_pos(corner).constrain_to(canvas);
+        let area = Area::new(Id::unique("tablet_bar_fps")).pivot(egui::Align2::RIGHT_BOTTOM).fixed_pos(corner).constrain_to(canvas);
         area.interactable(false).order(Order::Foreground).show(ctx, |ui| {
             egui::Frame::NONE.fill(BACKGROUND).corner_radius(6).inner_margin(6).show(ui, |ui| {
                 ui.label(egui::RichText::new(text).monospace().size(11.0).color(Color32::from_rgb(135, 225, 160)));
@@ -303,9 +303,9 @@ mod tests {
         let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
         let press = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers };
         let to = |x, y| egui::Event::PointerMoved(grip + vec2(x, y));
-        let up = vec![vec![to(0.0, 0.0)], vec![press(grip, true)], vec![to(40.0, -60.0)], vec![to(100.0, -200.0)], vec![]];
+        let up = vec![vec![to(0.0, 0.0)], vec![press(grip, true)], vec![to(40.0, 60.0)], vec![to(100.0, 200.0)], vec![]];
         let moved = drawn(&ctx, &mut bar, canvas, &up);
-        assert!(moved.top() < before.top() - 100.0 && moved.left() > before.left() + 50.0, "{before:?} {moved:?}");
+        assert!(moved.top() > before.top() + 100.0 && moved.left() > before.left() + 50.0, "{before:?} {moved:?}");
         let out = vec![vec![to(-900.0, 900.0)], vec![press(grip + vec2(-900.0, 900.0), false)], vec![], vec![]];
         let back = drawn(&ctx, &mut bar, canvas, &out);
         assert!(canvas.contains_rect(back), "{back:?}");

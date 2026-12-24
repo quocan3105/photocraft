@@ -167,25 +167,14 @@ pub(crate) struct Input {
 }
 
 /// Android's `MotionEvent.BUTTON_*` bits.
-const BUTTONS: [(u32, PointerButton); 5] = [
-    (1, PointerButton::Primary),
-    (2, PointerButton::Secondary),
-    (4, PointerButton::Middle),
-    (8, PointerButton::Extra1),
-    (16, PointerButton::Extra2),
-];
+const BUTTONS: [(u32, PointerButton); 5] =
+    [(1, PointerButton::Primary), (2, PointerButton::Secondary), (4, PointerButton::Middle), (8, PointerButton::Extra1), (16, PointerButton::Extra2)];
 
 impl Input {
     fn modifiers(&self) -> Modifiers {
         let held = |left, right| self.held.contains(&left) || self.held.contains(&right);
         let ctrl = held(Key::ControlLeft, Key::ControlRight);
-        Modifiers {
-            alt: held(Key::AltLeft, Key::AltRight),
-            ctrl,
-            shift: held(Key::ShiftLeft, Key::ShiftRight),
-            mac_cmd: false,
-            command: ctrl,
-        }
+        Modifiers { alt: held(Key::AltLeft, Key::AltRight), ctrl, shift: held(Key::ShiftLeft, Key::ShiftRight), mac_cmd: false, command: ctrl }
     }
 
     /// Completes the frame's input: gives winit's events the modifiers held, then adds `messages`. `pixels` is the
