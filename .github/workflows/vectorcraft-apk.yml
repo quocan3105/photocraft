@@ -384,7 +384,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [light/still, light/hover, light/draw, light/pan, heavy/pan, heavy/draw]
+        scenario: [light/still, light/hover-panels, light/draw, light/pan, light/zoom, heavy/draw]
     steps:
       - name: Find the last bench
         env:
