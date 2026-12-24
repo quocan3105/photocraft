@@ -182,6 +182,22 @@ jobs:
         run: |
           set -euo pipefail
           export VECTORCRAFT_BUILD_SHA="$SOURCE_SHA"
+          # The compiler gets all but 2 GB of the memory: short of it, this step fails with its log and cache kept, instead of
+          # the runner being lost with both.
+          limit=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) * 1024 - 2 * 1024 * 1024 * 1024 ))
+          group=/sys/fs/cgroup/craft-build
+          if sudo mkdir -p "$group" && echo "$limit" | sudo tee "$group/memory.max" && echo $$ | sudo tee "$group/cgroup.procs" >/dev/null; then
+            echo "compiler memory limit: $limit bytes"
+          else
+            echo "::warning::No memory limit for the compiler."
+          fi
+          (
+            while sleep 60; do
+              echo "[$(date +%T)] $(free -m | awk '/Mem:/ {printf "RAM free %s MB", $7} /Swap:/ {printf ", swap used %s MB", $3}'), disk free $(df --output=avail -BG / | tail -n 1 | tr -d ' '), largest: $(ps -C rustc -o rss=,args= --sort=-rss | head -n 3 | awk '{name="?"; for (i=2;i<NF;i++) if ($i=="--crate-name") name=$(i+1); printf "%s %d MB; ", name, $1/1024}')"
+            done
+          ) &
+          watch=$!
+          trap 'kill "$watch" 2>/dev/null || true' EXIT
           cargo ndk -t arm64-v8a --platform 31 \
             -o apps/vectorcraft-android/android/app/src/main/jniLibs \
             build -p vectorcraft-android --profile android-release
