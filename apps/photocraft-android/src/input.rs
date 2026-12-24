@@ -42,6 +42,10 @@ pub(crate) enum Message {
     Text(String),
     /// `d count`: characters an input method took back.
     Delete(usize),
+    /// `c level`: Android `PowerManager.THERMAL_STATUS_*` level.
+    Thermal(u8),
+    /// `r`: Android `onTrimMemory` asked the app to shed caches and flush state.
+    Trim,
 }
 
 impl Message {
@@ -68,6 +72,8 @@ impl Message {
             "f" => Self::Files,
             "t" => Self::Text(from_hex(fields.next()?)?),
             "d" => Self::Delete(fields.next()?.parse().ok()?),
+            "c" => Self::Thermal(fields.next()?.parse().ok()?),
+            "r" => Self::Trim,
             _ => return None,
         })
     }
@@ -155,6 +161,10 @@ pub(crate) struct Tablet {
     pub(crate) barrel_pressed: bool,
     /// An answer waits in `Inbox/`.
     pub(crate) files: bool,
+    /// Latest Android thermal status (`PowerManager.THERMAL_STATUS_*`), if reported this frame.
+    pub(crate) thermal: Option<u8>,
+    /// Android `onTrimMemory` fired.
+    pub(crate) trim: bool,
 }
 
 /// The input state held from frame to frame.
@@ -286,6 +296,8 @@ impl Input {
                     tap(raw, Key::Backspace);
                 }
             }
+            Message::Thermal(level) => tablet.thermal = Some(level),
+            Message::Trim => tablet.trim = true,
         }
     }
 }
@@ -372,6 +384,12 @@ mod tests {
         assert_eq!(events, [Event::PointerMoved(pos2(2.0, 2.0))]);
         let first = Pen { pressure: 0.5, tilt: [10.0, -20.0], eraser: false };
         let second = Pen { pressure: 1.0, tilt: [0.0, 0.0], eraser: true };
-        assert_eq!(tablet, Tablet { pen: vec![Some(first), Some(second), None], barrel: Some(true), barrel_pressed: true, files: true });
+        assert_eq!(
+            tablet,
+            Tablet { pen: vec![Some(first), Some(second), None], barrel: Some(true), barrel_pressed: true, files: true, thermal: None, trim: false }
+        );
+        let (_, sys) = run(&mut Input::default(), vec![], "c 2\nr\n");
+        assert_eq!(sys.thermal, Some(2));
+        assert!(sys.trim);
     }
 }

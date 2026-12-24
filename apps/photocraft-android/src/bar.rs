@@ -26,6 +26,8 @@ const SIZES: RangeInclusive<u32> = 60..=160;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Pressed {
     Open,
+    Undo,
+    Redo,
     /// The interface in [`Bar::size`].
     Size,
 }
@@ -114,7 +116,15 @@ impl Bar {
     }
 
     fn buttons(&mut self, ui: &mut Ui, lock: &mut ViewportLock, view: Option<Placement>) -> Option<Pressed> {
-        let open = Button::new("Mở").show(ui).clicked().then_some(Pressed::Open);
+        let mut action = Button::new("Mở").show(ui).clicked().then_some(Pressed::Open);
+        if view.is_some() {
+            if Button::new("Undo").named("Hoàn tác").show(ui).clicked() {
+                action = Some(Pressed::Undo);
+            }
+            if Button::new("Redo").named("Làm lại").show(ui).clicked() {
+                action = Some(Pressed::Redo);
+            }
+        }
         lock.buttons(ui, view);
         let mut size = self.size;
         if Button::new("UI −").show(ui).clicked() {
@@ -131,7 +141,7 @@ impl Bar {
             self.save();
         }
         if size == self.size {
-            return open;
+            return action;
         }
         self.size = size;
         self.save();

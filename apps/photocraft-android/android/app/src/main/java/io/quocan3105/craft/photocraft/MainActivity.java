@@ -7,6 +7,7 @@ import android.app.ApplicationExitInfo;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentCallbacks2;
 import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.ContentValues;
@@ -18,7 +19,9 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.Process;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.system.ErrnoException;
@@ -73,7 +76,10 @@ import java.util.concurrent.TimeUnit;
 public class MainActivity extends GameActivity {
     private static final int REQ_OPEN = 9201;
     private static final int REQ_SAVE = 9202;
-    private static final long POLL_MS = 120;
+    private static final long POLL_ACTIVE_MS = 120;
+    private static final long POLL_IDLE_MS = 500;
+    private static final long PEN_PALM_GRACE_MS = 250;
+    private static final float HOVER_DEADZONE_PX = 0.6f;
     /** The folder under Download/ that receives exports with no place of their own. */
     private static final String PUBLIC_FOLDER = "PhotoCraft";
 
@@ -94,12 +100,21 @@ public class MainActivity extends GameActivity {
     private String pickExtension = "";
 
     private boolean penDown;
+    private boolean penHovering;
     private boolean penButton;
     private boolean dropFingers;
     private boolean mouseTap;
+    private long lastPenMs;
+    private float lastHoverX = Float.NaN;
+    private float lastHoverY = Float.NaN;
     private float swipeX;
     private float swipeY;
     private String typed = "";
+    private long activePollUntilMs;
+    private int thermalStatus = PowerManager.THERMAL_STATUS_NONE;
+    private PowerManager powerManager;
+    private final PowerManager.OnThermalStatusChangedListener thermalListener = status ->
+            handler.post(() -> onThermalStatus(status));
 
     // ---- life cycle ------------------------------------------------------------------------------------------------
 
@@ -112,8 +127,13 @@ public class MainActivity extends GameActivity {
         prepareFiles();
         // Starts the Rust thread, so the environment it reads must be complete before this.
         super.onCreate(state);
+        powerManager = getSystemService(PowerManager.class);
+        if (powerManager != null) {
+            thermalStatus = powerManager.getCurrentThermalStatus();
+            powerManager.addThermalStatusListener(thermalListener);
+        }
         applyTabletChrome();
-        enableHighestRefreshRate();
+        applyRefreshRate();
         if (state == null) handleIntent(getIntent());
         handler.postDelayed(this::reportLastCrash, 1200);
     }
@@ -135,11 +155,22 @@ public class MainActivity extends GameActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (powerManager != null) thermalStatus = powerManager.getCurrentThermalStatus();
         applyTabletChrome();
-        enableHighestRefreshRate();
+        applyRefreshRate();
+        send("c " + thermalStatus);
         polling = true;
+        activePollUntilMs = SystemClock.uptimeMillis() + 6000;
         handler.removeCallbacks(poll);
         handler.post(poll);
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE || level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            send("r");
+        }
     }
 
     @Override
@@ -164,6 +195,12 @@ public class MainActivity extends GameActivity {
      */
     @Override
     protected void onDestroy() {
+        if (powerManager != null) {
+            try {
+                powerManager.removeThermalStatusListener(thermalListener);
+            } catch (RuntimeException ignored) {
+            }
+        }
         io.shutdown();
         try {
             io.awaitTermination(4, TimeUnit.SECONDS);
@@ -174,17 +211,35 @@ public class MainActivity extends GameActivity {
         super.onDestroy();
     }
 
-    // ---- window ----------------------------------------------------------------------------------------------------
+    // ---- window & thermal ------------------------------------------------------------------------------------------
 
-    private void enableHighestRefreshRate() {
+    private void onThermalStatus(int status) {
+        if (status == thermalStatus) return;
+        thermalStatus = status;
+        applyRefreshRate();
+        send("c " + status);
+    }
+
+    /**
+     * Picks 120 Hz while cool for crisp S Pen drawing, and steps smoothly to 60 Hz once Android reports
+     * MODERATE+ thermal load so the tablet cools down instead of hitting harsh emergency throttling.
+     */
+    private void applyRefreshRate() {
         Display display = getDisplay();
         if (display == null) return;
         Display.Mode current = display.getMode();
+        boolean cap60 = thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE;
         Display.Mode best = current;
         for (Display.Mode mode : display.getSupportedModes()) {
-            if (mode.getPhysicalWidth() == current.getPhysicalWidth()
-                    && mode.getPhysicalHeight() == current.getPhysicalHeight()
-                    && mode.getRefreshRate() > best.getRefreshRate()) {
+            if (mode.getPhysicalWidth() != current.getPhysicalWidth()
+                    || mode.getPhysicalHeight() != current.getPhysicalHeight()) continue;
+            float hz = mode.getRefreshRate();
+            float bestHz = best.getRefreshRate();
+            if (cap60) {
+                boolean fits = hz <= 62.0f && hz >= 55.0f;
+                boolean bestFits = bestHz <= 62.0f && bestHz >= 55.0f;
+                if ((fits && !bestFits) || (fits && hz > bestHz) || (!bestFits && hz < bestHz)) best = mode;
+            } else if (hz > bestHz) {
                 best = mode;
             }
         }
@@ -275,12 +330,20 @@ public class MainActivity extends GameActivity {
         if (pipe != null && event.isFromSource(InputDevice.SOURCE_MOUSE)) {
             return mouseEvent(event);
         }
-        // A palm that lands while the pen draws is no touch, for its whole contact.
-        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) dropFingers = penDown;
+        // Reject accidental palm touches while the S Pen is touching, hovering, or just lifted (<250 ms).
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            long now = SystemClock.uptimeMillis();
+            dropFingers = penDown || penHovering || (now - lastPenMs) < PEN_PALM_GRACE_MS;
+        }
         return dropFingers || super.processMotionEvent(event);
     }
 
-    private final Runnable pointerGone = () -> send("x");
+    private final Runnable pointerGone = () -> {
+        penHovering = false;
+        lastHoverX = Float.NaN;
+        lastHoverY = Float.NaN;
+        send("x");
+    };
 
     private boolean penEvent(MotionEvent event, boolean eraser) {
         // Samsung reports a contact made with the S Pen's button held as actions 211 (down) to 214 (cancel).
@@ -296,11 +359,22 @@ public class MainActivity extends GameActivity {
             penButton = button;
             send(button ? "b 1" : "b 0");
         }
+        lastPenMs = SystemClock.uptimeMillis();
         switch (pen.getActionMasked()) {
             case MotionEvent.ACTION_HOVER_ENTER:
             case MotionEvent.ACTION_HOVER_MOVE:
                 handler.removeCallbacks(pointerGone);
-                send("h " + pen.getX() + " " + pen.getY());
+                penHovering = true;
+                float hx = pen.getX();
+                float hy = pen.getY();
+                if (!Float.isNaN(lastHoverX)
+                        && Math.abs(hx - lastHoverX) < HOVER_DEADZONE_PX
+                        && Math.abs(hy - lastHoverY) < HOVER_DEADZONE_PX) {
+                    return true;
+                }
+                lastHoverX = hx;
+                lastHoverY = hy;
+                send("h " + hx + " " + hy);
                 return true;
             case MotionEvent.ACTION_HOVER_EXIT:
                 // Sent before a contact as well as when the pen leaves: only a pen that does not land has left.
@@ -309,6 +383,9 @@ public class MainActivity extends GameActivity {
             case MotionEvent.ACTION_DOWN:
                 handler.removeCallbacks(pointerGone);
                 penDown = true;
+                penHovering = true;
+                lastHoverX = pen.getX();
+                lastHoverY = pen.getY();
                 // Every sample as the digitizer makes it, not one a frame.
                 mSurfaceView.requestUnbufferedDispatch(pen);
                 sendPen(pen, eraser);
@@ -436,12 +513,22 @@ public class MainActivity extends GameActivity {
         @Override
         public void run() {
             if (!polling) return;
+            boolean active = false;
             List<String> open = takeRequest(new File(root, ".pick_open"));
-            if (open != null) launchOpen(open);
+            if (open != null) {
+                launchOpen(open);
+                active = true;
+            }
             List<String> save = takeRequest(new File(root, ".pick_save"));
-            if (save != null) launchSave(save);
-            serveOutbox();
-            handler.postDelayed(this, POLL_MS);
+            if (save != null) {
+                launchSave(save);
+                active = true;
+            }
+            if (serveOutbox()) active = true;
+            long now = SystemClock.uptimeMillis();
+            if (active) activePollUntilMs = now + 8000;
+            long delay = now < activePollUntilMs ? POLL_ACTIVE_MS : POLL_IDLE_MS;
+            handler.postDelayed(this, delay);
         }
     };
 
@@ -624,9 +711,9 @@ public class MainActivity extends GameActivity {
         send("f");
     }
 
-    private void serveOutbox() {
+    private boolean serveOutbox() {
         File[] requests = new File(root, "Outbox").listFiles((dir, name) -> !name.startsWith("."));
-        if (requests == null || requests.length == 0) return;
+        if (requests == null || requests.length == 0) return false;
         Arrays.sort(requests);
         for (File request : requests) {
             List<String> lines = takeRequest(request);
@@ -639,6 +726,7 @@ public class MainActivity extends GameActivity {
             }
         }
         io.execute(this::mirrorExports);
+        return true;
     }
 
     private void openUrl(String url) {

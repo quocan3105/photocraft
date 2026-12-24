@@ -47,6 +47,27 @@ fn keep_panics(private: &Path) {
     }));
 }
 
+/// Reads total physical memory in GiB from `/proc/meminfo` (defaults to 8 GiB on Tab S8).
+fn total_memory_gib() -> u64 {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else { return 8 };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            if let Some(kib) = rest.split_whitespace().next().and_then(|value| value.parse::<u64>().ok()) {
+                return (kib / (1024 * 1024)).max(1);
+            }
+        }
+    }
+    8
+}
+
+/// Cap Rayon's global pool to 4 threads on mobile SoCs so heavy filters and composites never saturate all 8 cores
+/// simultaneously, leaving clean CPU & thermal headroom for the 120 Hz UI/Vulkan submit thread.
+fn configure_worker_pool() {
+    let cores = std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(8);
+    let workers = cores.clamp(2, 4);
+    let _ = rayon::ThreadPoolBuilder::new().num_threads(workers).build_global();
+}
+
 /// Runs the app until its window closes.
 pub(crate) fn run(app: android_activity::AndroidApp) {
     if log::set_logger(&Logcat).is_ok() {
@@ -56,6 +77,7 @@ pub(crate) fn run(app: android_activity::AndroidApp) {
     let shared = app.external_data_path().unwrap_or_else(|| private.clone());
     keep_panics(&private);
     photocraft_raster::memory::set_heap_counter(|| crate::ALLOCATOR.allocated() as u64);
+    configure_worker_pool();
 
     let mut options = eframe::NativeOptions {
         android_app: Some(app),
@@ -64,12 +86,19 @@ pub(crate) fn run(app: android_activity::AndroidApp) {
         persist_window: false,
         ..Default::default()
     };
-    // A frame a refresh, without tearing: 120 Hz once `MainActivity` has picked that display mode.
+    // A frame a refresh, without tearing: 120 Hz while cool, stepping smoothly to 60 Hz under thermal load.
     options.wgpu_options.surface.present_mode = eframe::wgpu::PresentMode::AutoVsync;
     gpu_canvas::use_adapter_limits(&mut options.wgpu_options.wgpu_setup);
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
         create.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
         create.instance_descriptor.backends = eframe::wgpu::Backends::VULKAN | eframe::wgpu::Backends::GL;
+        // Favor lean Vulkan allocator slabs on shared-RAM Android tablets to keep VRAM and memory heat down.
+        let base_descriptor = create.device_descriptor.clone();
+        create.device_descriptor = Arc::new(move |adapter| {
+            let mut desc = base_descriptor(adapter);
+            desc.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;
+            desc
+        });
     }
     let result = eframe::run_native("PhotoCraft", options, Box::new(move |cc| Ok(Box::new(Shell::new(cc, &private, shared)))));
     if let Err(error) = result {
@@ -88,6 +117,7 @@ struct Shell {
     lock: ViewportLock,
     bar: Bar,
     cores: Option<Cores>,
+    thermal_status: u8,
     last_frame: Instant,
     frame_ms: f32,
 }
@@ -105,13 +135,15 @@ impl Shell {
         });
 
         PhotocraftApp::setup_context(ctx, AppTheme::pro());
+        ctx.all_styles_mut(|style| style.animation_time = 0.12);
         let mut app = PhotocraftApp::with_context(ctx.clone(), Session::new(), services);
         app.background_jobs = true;
         if first_run {
+            let mem_percent = if total_memory_gib() <= 8 { 35 } else { 45 };
             app.session.prefs.edit(|prefs| {
                 prefs.enhanced_controls.rotate_view_with_trackpad = true;
-                // Android ends an app that takes most of the memory; the desktop's share is larger.
-                prefs.performance.memory_usage_percent = Some(45);
+                // Keep comfortable OS headroom on 8 GB tablets to avoid swap thrashing and LMK kills.
+                prefs.performance.memory_usage_percent = Some(mem_percent);
             });
         }
         if let Some(state) = cc.wgpu_render_state.clone() {
@@ -145,6 +177,7 @@ impl Shell {
             lock: ViewportLock::default(),
             bar,
             cores,
+            thermal_status: 0,
             last_frame: Instant::now(),
             frame_ms: 0.0,
         };
@@ -186,6 +219,12 @@ impl Shell {
         let canvas = self.canvas(ctx);
         match self.bar.show(ctx, canvas, &mut self.lock, view) {
             Some(Pressed::Open) => self.files.open_documents(),
+            Some(Pressed::Undo) => {
+                let _ = self.app.run("edit.undo", serde_json::json!({}));
+            }
+            Some(Pressed::Redo) => {
+                let _ = self.app.run("edit.redo", serde_json::json!({}));
+            }
             Some(Pressed::Size) => self.apply_size(ctx),
             None => {}
         }
@@ -193,12 +232,19 @@ impl Shell {
             let perf = &self.app.perf;
             let backend = if perf.gpu { perf.gpu_info.backend.as_str() } else { "cpu" };
             let fallback = perf.gpu_fallback.as_deref().map(|reason| format!(" | {reason}")).unwrap_or_default();
+            let heap_mb = crate::ALLOCATOR.allocated() / (1024 * 1024);
+            let thermal = match self.thermal_status {
+                0..=1 => "Mát",
+                2 => "Ấm 60Hz",
+                _ => "Nóng 60Hz",
+            };
             let text = format!(
-                "{:.0} FPS | UI {:.1} ms | vẽ {:.1} ms | tải {:.1} ms | {backend}{fallback}",
+                "{:.0} FPS | UI {:.1} ms | vẽ {:.1} ms | tải {:.1} ms | {}M | {thermal} | {backend}{fallback}",
                 1000.0 / self.frame_ms.max(0.1),
                 perf.ui_ms,
                 perf.composite_ms,
-                perf.upload_ms
+                perf.upload_ms,
+                heap_mb
             );
             self.bar.show_fps(ctx, canvas, text);
         }
@@ -223,10 +269,24 @@ impl eframe::App for Shell {
         let held = tablet.barrel.unwrap_or(self.barrel.get().held);
         self.barrel.set(BarrelInput { held, pressed: tablet.barrel_pressed, ..BarrelInput::default() });
         self.look |= tablet.files;
+        if let Some(level) = tablet.thermal {
+            self.thermal_status = level;
+            if let Some(cores) = &mut self.cores {
+                cores.set_warm(level >= 2);
+            }
+            log::info!("thermal status -> {level}");
+        }
+        if self.lock.blocks_zoom() {
+            raw.events.retain(|event| match event {
+                egui::Event::Zoom(_) => false,
+                egui::Event::MouseWheel { modifiers, .. } if modifiers.ctrl || modifiers.command || modifiers.mac_cmd => false,
+                _ => true,
+            });
+        }
         let leaving = raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)));
         eframe::App::raw_input_hook(&mut *self.app, ctx, raw);
-        if leaving {
-            // Android may end the app before it is seen again.
+        if leaving || tablet.trim {
+            // Android may end the app before it is seen again, or asked to shed memory under pressure.
             prefs_ui::autosave_now(&mut self.app);
         }
     }

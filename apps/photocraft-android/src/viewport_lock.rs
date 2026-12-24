@@ -33,6 +33,11 @@ fn wrap(degrees: f32) -> f32 {
 }
 
 impl ViewportLock {
+    /// Whether pinch/wheel zoom gestures should be dropped before reaching the canvas.
+    pub(crate) fn blocks_zoom(&self) -> bool {
+        self.zoom.is_some() || self.center.is_some()
+    }
+
     /// `now`, held to what is locked.
     pub(crate) fn hold(&self, now: Placement) -> Placement {
         Placement { rotation: self.angle.unwrap_or(now.rotation), zoom: self.zoom.unwrap_or(now.zoom), center: self.center.unwrap_or(now.center) }
@@ -130,8 +135,10 @@ mod tests {
         assert_eq!(lock.hold(MOVED), MOVED);
         lock.toggle_zoom(NOW);
         assert_eq!(lock.hold(MOVED), Placement { zoom: NOW.zoom, ..MOVED });
+        assert!(lock.blocks_zoom());
         lock.toggle_zoom(MOVED);
         assert_eq!(lock.hold(MOVED), MOVED);
+        assert!(!lock.blocks_zoom());
     }
 
     #[test]
