@@ -265,10 +265,6 @@ public class MainActivity extends GameActivity {
         }
     }
 
-    private static String line(String format, Object... values) {
-        return String.format(Locale.ROOT, format, values);
-    }
-
     /** GameActivity's one way into the app for touch, pen and mouse events, in the surface's own pixels. */
     @Override
     protected boolean processMotionEvent(MotionEvent event) {
@@ -304,7 +300,7 @@ public class MainActivity extends GameActivity {
             case MotionEvent.ACTION_HOVER_ENTER:
             case MotionEvent.ACTION_HOVER_MOVE:
                 handler.removeCallbacks(pointerGone);
-                send(line("h %.2f %.2f", pen.getX(), pen.getY()));
+                send("h " + pen.getX() + " " + pen.getY());
                 return true;
             case MotionEvent.ACTION_HOVER_EXIT:
                 // Sent before a contact as well as when the pen leaves: only a pen that does not land has left.
@@ -339,7 +335,7 @@ public class MainActivity extends GameActivity {
         double turn = -pen.getOrientation();
         double tiltX = Math.toDegrees(Math.atan2(Math.sin(turn) * Math.sin(tilt), Math.cos(tilt)));
         double tiltY = Math.toDegrees(Math.atan2(Math.cos(turn) * Math.sin(tilt), Math.cos(tilt)));
-        send(line("p %.4f %.2f %.2f %d", pen.getPressure(), tiltX, tiltY, eraser ? 1 : 0));
+        send("p " + pen.getPressure() + " " + (float) tiltX + " " + (float) tiltY + (eraser ? " 1" : " 0"));
     }
 
     private boolean mouseEvent(MotionEvent event) {
@@ -348,19 +344,19 @@ public class MainActivity extends GameActivity {
         int action = event.getActionMasked();
         int gesture = event.getClassification();
         if (gesture == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE) {
-            if (action == MotionEvent.ACTION_MOVE) send(line("s %.2f %.2f %.2f %.2f", x, y, x - swipeX, y - swipeY));
+            if (action == MotionEvent.ACTION_MOVE) send("s " + x + " " + y + " " + (x - swipeX) + " " + (y - swipeY));
             swipeX = x;
             swipeY = y;
             return true;
         }
         if (gesture == MotionEvent.CLASSIFICATION_PINCH) {
-            if (action == MotionEvent.ACTION_MOVE) send(line("z %.5f", event.getAxisValue(MotionEvent.AXIS_GESTURE_PINCH_SCALE_FACTOR)));
+            if (action == MotionEvent.ACTION_MOVE) send("z " + event.getAxisValue(MotionEvent.AXIS_GESTURE_PINCH_SCALE_FACTOR));
             return true;
         }
         switch (action) {
             case MotionEvent.ACTION_SCROLL:
-                send(line("w %.2f %.2f %.3f %.3f", x, y,
-                        event.getAxisValue(MotionEvent.AXIS_HSCROLL), event.getAxisValue(MotionEvent.AXIS_VSCROLL)));
+                send("w " + x + " " + y + " " + event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                        + " " + event.getAxisValue(MotionEvent.AXIS_VSCROLL));
                 return true;
             case MotionEvent.ACTION_HOVER_EXIT:
                 handler.postDelayed(pointerGone, 80);
@@ -368,7 +364,7 @@ public class MainActivity extends GameActivity {
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 mouseTap = false;
-                send(line("m %.2f %.2f 0", x, y));
+                send("m " + x + " " + y + " 0");
                 return true;
             case MotionEvent.ACTION_DOWN:
                 // A tap on a touchpad can come without a button.
@@ -378,7 +374,7 @@ public class MainActivity extends GameActivity {
                 break;
         }
         handler.removeCallbacks(pointerGone);
-        send(line("m %.2f %.2f %d", x, y, mouseTap ? MotionEvent.BUTTON_PRIMARY : event.getButtonState()));
+        send("m " + x + " " + y + " " + (mouseTap ? MotionEvent.BUTTON_PRIMARY : event.getButtonState()));
         return true;
     }
 
@@ -428,7 +424,7 @@ public class MainActivity extends GameActivity {
             int end = Math.min(text.length(), i + 256);
             if (end < text.length() && Character.isHighSurrogate(text.charAt(end - 1))) end--;
             StringBuilder hex = new StringBuilder("t ");
-            for (byte b : text.substring(i, end).getBytes(StandardCharsets.UTF_8)) hex.append(line("%02x", b & 0xff));
+            for (byte b : text.substring(i, end).getBytes(StandardCharsets.UTF_8)) hex.append(String.format(Locale.ROOT, "%02x", b & 0xff));
             send(hex.toString());
             i = end;
         }

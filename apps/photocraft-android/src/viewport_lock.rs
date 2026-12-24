@@ -1,6 +1,8 @@
 //! The viewport lock of the tablet bar, for drawing with a palm on the screen: the view's angle, its zoom, or the whole
 //! view stays where it was set. The same lock as the web build's (`apps/photocraft-web/src/viewport_lock.rs`).
 
+use crate::bar::{Button, TEXT, popup_frame};
+
 /// The view of a document: its rotation in degrees, its zoom and the point at its centre.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Placement {
@@ -51,37 +53,37 @@ impl ViewportLock {
     }
 
     /// The bar's three buttons, for the active document's view.
-    #[cfg(target_os = "android")]
     pub(crate) fn buttons(&mut self, ui: &mut egui::Ui, now: Option<Placement>) {
-        use crate::shell::button;
         let shown = wrap(self.angle.or(now.map(|now| now.rotation)).unwrap_or(0.0));
-        let locked = |on: bool, name: &str| if on { format!("🔒 {name}") } else { name.to_owned() };
-        if button(ui, &format!("{} ▾", locked(self.angle.is_some(), &format!("Góc {shown:.0}°"))), self.angle.is_some()).clicked() {
+        if Button::new(&format!("Góc {shown:.0}°")).locked(self.angle.is_some()).menu().show(ui).clicked() {
             self.popup = !self.popup;
         }
-        if button(ui, &locked(self.zoom.is_some(), "Zoom"), self.zoom.is_some()).clicked()
+        if Button::new("Zoom").locked(self.zoom.is_some()).show(ui).clicked()
             && let Some(now) = now
         {
             self.toggle_zoom(now);
         }
-        if button(ui, &locked(self.center.is_some(), "Khung"), self.center.is_some()).clicked()
+        if Button::new("Khung").locked(self.center.is_some()).show(ui).clicked()
             && let Some(now) = now
         {
             self.toggle_view(now);
         }
     }
 
-    /// The angle popup, above the bar.
-    #[cfg(target_os = "android")]
-    pub(crate) fn angle_popup(&mut self, ctx: &egui::Context, now: Option<Placement>) {
-        use crate::shell::{BACKGROUND, TEXT, button};
+    /// The angle popup, over the bar, or under it where `canvas` has no room over it.
+    pub(crate) fn angle_popup(&mut self, ctx: &egui::Context, canvas: egui::Rect, bar: egui::Rect, now: Option<Placement>) {
         if !self.popup {
             return;
         }
-        let area = egui::Area::new(egui::Id::new("tablet_bar_angle")).anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -72.0));
+        let (pivot, corner) = if bar.top() - canvas.top() > 130.0 {
+            (egui::Align2::LEFT_BOTTOM, bar.left_top() - egui::vec2(0.0, 6.0))
+        } else {
+            (egui::Align2::LEFT_TOP, bar.left_bottom() + egui::vec2(0.0, 6.0))
+        };
+        let area = egui::Area::new(egui::Id::unique("tablet_bar_angle")).pivot(pivot).fixed_pos(corner).constrain_to(canvas);
         area.order(egui::Order::Foreground).show(ctx, |ui| {
-            egui::Frame::NONE.fill(BACKGROUND).corner_radius(8).inner_margin(8).show(ui, |ui| {
-                ui.set_max_width(260.0);
+            popup_frame().show(ui, |ui| {
+                ui.set_max_width(270.0);
                 ui.visuals_mut().override_text_color = Some(TEXT);
                 let mut degrees = self.angle.unwrap_or(self.typed);
                 let mut held = self.angle.is_some();
@@ -90,18 +92,18 @@ impl ViewportLock {
                     if ui.add(egui::DragValue::new(&mut degrees).range(-180.0..=180.0).speed(1.0).suffix("°")).changed() {
                         held = true;
                     }
-                    if button(ui, "×", false).clicked() {
+                    if Button::new("×").named("Đóng").show(ui).clicked() {
                         self.popup = false;
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
                     if let Some(now) = now
-                        && button(ui, "Góc hiện tại", false).clicked()
+                        && Button::new("Góc hiện tại").show(ui).clicked()
                     {
                         (degrees, held) = (now.rotation, true);
                     }
                     for preset in [0.0, -45.0, -30.0, -15.0, 15.0, 30.0, 45.0, 90.0] {
-                        if button(ui, &format!("{preset:.0}°"), false).clicked() {
+                        if Button::new(&format!("{preset:.0}°")).show(ui).clicked() {
                             (degrees, held) = (preset, true);
                         }
                     }

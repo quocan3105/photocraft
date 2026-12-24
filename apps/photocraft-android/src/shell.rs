@@ -1,5 +1,5 @@
-//! The Android shell around the app: start-up, the frame's tablet input, files from the system picker, and the bar in
-//! the bottom left corner.
+//! The Android shell around the app: start-up, the frame's tablet input, files from the system picker, and the bar over
+//! the canvas.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -13,19 +13,11 @@ use photocraft_ui_egui::stylus::PenSample;
 use photocraft_ui_egui::theme::AppTheme;
 use photocraft_ui_egui::{PhotocraftApp, gpu_canvas, prefs_ui, texel_guard};
 
+use crate::bar::{Bar, Pressed};
 use crate::bridge::TabletFiles;
+use crate::cores::Cores;
 use crate::input::{Input, Pipe};
 use crate::viewport_lock::{Placement, ViewportLock};
-
-pub(crate) const BACKGROUND: egui::Color32 = egui::Color32::from_rgba_premultiplied(15, 17, 20, 225);
-pub(crate) const TEXT: egui::Color32 = egui::Color32::from_rgb(235, 240, 248);
-const IDLE: egui::Color32 = egui::Color32::from_rgb(38, 42, 50);
-const ACTIVE: egui::Color32 = egui::Color32::from_rgb(38, 92, 168);
-
-/// The interface sizes UI − and UI + step through, in percent.
-const SMALLEST: u32 = 60;
-const LARGEST: u32 = 160;
-const STEP: u32 = 5;
 
 /// Writes the log to stderr, which android-activity passes on to logcat.
 struct Logcat;
@@ -63,6 +55,7 @@ pub(crate) fn run(app: android_activity::AndroidApp) {
     let private = app.internal_data_path().unwrap_or_else(std::env::temp_dir);
     let shared = app.external_data_path().unwrap_or_else(|| private.clone());
     keep_panics(&private);
+    photocraft_raster::memory::set_heap_counter(|| crate::ALLOCATOR.allocated() as u64);
 
     let mut options = eframe::NativeOptions {
         android_app: Some(app),
@@ -84,31 +77,6 @@ pub(crate) fn run(app: android_activity::AndroidApp) {
     }
 }
 
-/// What the bar remembers from one run to the next, in `tablet-bar.json`.
-struct Bar {
-    file: PathBuf,
-    /// The interface size in percent.
-    size: u32,
-    fps: bool,
-    folded: bool,
-}
-
-impl Bar {
-    fn load(file: PathBuf) -> Self {
-        let saved = std::fs::read_to_string(&file).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()).unwrap_or_default();
-        let flag = |name: &str| saved.get(name).and_then(serde_json::Value::as_bool).unwrap_or(false);
-        let size = saved.get("size").and_then(serde_json::Value::as_u64).and_then(|size| u32::try_from(size).ok()).unwrap_or(100);
-        Self { size: size.clamp(SMALLEST, LARGEST), fps: flag("fps"), folded: flag("folded"), file }
-    }
-
-    fn save(&self) {
-        let text = serde_json::json!({ "size": self.size, "fps": self.fps, "folded": self.folded }).to_string();
-        if let Err(error) = std::fs::write(&self.file, text) {
-            log::warn!("could not keep the tablet bar's settings: {error}");
-        }
-    }
-}
-
 struct Shell {
     app: Box<PhotocraftApp>,
     files: Arc<TabletFiles>,
@@ -119,6 +87,7 @@ struct Shell {
     look: bool,
     lock: ViewportLock,
     bar: Bar,
+    cores: Option<Cores>,
     last_frame: Instant,
     frame_ms: f32,
 }
@@ -162,6 +131,10 @@ impl Shell {
             Pipe::open(Path::new(&path), move || ctx.request_repaint()).inspect_err(|error| log::error!("no mouse and pen input: {error}")).ok()
         });
         let bar = Bar::load(private.join("tablet-bar.json"));
+        // The threads that share out heavy work, a thread for each core, before this one leaves the slow cores: they and the
+        // threads started above keep every core.
+        log::info!("{} worker threads", rayon::current_num_threads());
+        let cores = Cores::claim();
         let shell = Self {
             app,
             files,
@@ -171,6 +144,7 @@ impl Shell {
             look: true,
             lock: ViewportLock::default(),
             bar,
+            cores,
             last_frame: Instant::now(),
             frame_ms: 0.0,
         };
@@ -201,78 +175,38 @@ impl Shell {
         }
     }
 
+    /// Where the bar floats: the active document's canvas, or without one the window over its status line.
+    fn canvas(&self, ctx: &egui::Context) -> egui::Rect {
+        let window = ctx.content_rect();
+        let canvas = self.app.last_canvas_rect;
+        if self.app.session.active_index().is_some() && canvas.is_positive() {
+            canvas
+        } else {
+            window.with_max_y(window.bottom() - 30.0)
+        }
+    }
+
     fn show_bar(&mut self, ctx: &egui::Context, view: Option<Placement>) {
-        let area = egui::Area::new(egui::Id::new("tablet_bar")).anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -30.0));
-        area.order(egui::Order::Foreground).show(ctx, |ui| {
-            egui::Frame::NONE.fill(BACKGROUND).corner_radius(8).inner_margin(4).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if button(ui, if self.bar.folded { "›" } else { "‹" }, false).clicked() {
-                        self.bar.folded = !self.bar.folded;
-                        self.bar.save();
-                    }
-                    if self.bar.folded {
-                        return;
-                    }
-                    if button(ui, "Mở", false).clicked() {
-                        self.files.open_documents();
-                    }
-                    self.lock.buttons(ui, view);
-                    let mut size = self.bar.size;
-                    if button(ui, "UI −", false).clicked() {
-                        size = size.saturating_sub(STEP).max(SMALLEST);
-                    }
-                    if button(ui, &format!("{}%", self.bar.size), false).clicked() {
-                        size = 100;
-                    }
-                    if button(ui, "UI +", false).clicked() {
-                        size = (size + STEP).min(LARGEST);
-                    }
-                    if size != self.bar.size {
-                        self.bar.size = size;
-                        self.apply_size(ctx);
-                        self.bar.save();
-                    }
-                    if button(ui, "FPS", self.bar.fps).clicked() {
-                        self.bar.fps = !self.bar.fps;
-                        self.bar.save();
-                    }
-                });
-            });
-        });
-        if self.bar.folded {
-            return;
+        let canvas = self.canvas(ctx);
+        match self.bar.show(ctx, canvas, &mut self.lock, view) {
+            Some(Pressed::Open) => self.files.open_documents(),
+            Some(Pressed::Size) => self.apply_size(ctx),
+            None => {}
         }
-        self.lock.angle_popup(ctx, view);
         if self.bar.fps {
-            self.show_fps(ctx);
+            let perf = &self.app.perf;
+            let backend = if perf.gpu { perf.gpu_info.backend.as_str() } else { "cpu" };
+            let fallback = perf.gpu_fallback.as_deref().map(|reason| format!(" | {reason}")).unwrap_or_default();
+            let text = format!(
+                "{:.0} FPS | UI {:.1} ms | vẽ {:.1} ms | tải {:.1} ms | {backend}{fallback}",
+                1000.0 / self.frame_ms.max(0.1),
+                perf.ui_ms,
+                perf.composite_ms,
+                perf.upload_ms
+            );
+            self.bar.show_fps(ctx, canvas, text);
         }
     }
-
-    fn show_fps(&self, ctx: &egui::Context) {
-        let perf = &self.app.perf;
-        let backend = if perf.gpu { perf.gpu_info.backend.as_str() } else { "cpu" };
-        let fallback = perf.gpu_fallback.as_deref().map(|reason| format!(" | {reason}")).unwrap_or_default();
-        let text = format!(
-            "{:.0} FPS | UI {:.1} ms | vẽ {:.1} ms | tải {:.1} ms | {backend}{fallback}",
-            1000.0 / self.frame_ms.max(0.1),
-            perf.ui_ms,
-            perf.composite_ms,
-            perf.upload_ms
-        );
-        let area = egui::Area::new(egui::Id::new("tablet_bar_fps")).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -30.0));
-        area.interactable(false).order(egui::Order::Foreground).show(ctx, |ui| {
-            egui::Frame::NONE.fill(BACKGROUND).corner_radius(6).inner_margin(6).show(ui, |ui| {
-                ui.label(egui::RichText::new(text).monospace().size(11.0).color(egui::Color32::from_rgb(135, 225, 160)));
-            });
-        });
-    }
-}
-
-/// A button of the bar, large enough for a finger.
-pub(crate) fn button(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
-    let label = egui::RichText::new(text).size(12.0).color(TEXT);
-    ui.add(egui::Button::new(label).fill(if active { ACTIVE } else { IDLE }).min_size(egui::vec2(30.0, 28.0)))
 }
 
 impl eframe::App for Shell {
@@ -321,6 +255,9 @@ impl eframe::App for Shell {
         eframe::App::ui(&mut *self.app, ui, frame);
         let view = self.hold_view();
         self.show_bar(ui.ctx(), view);
+        if let Some(cores) = &mut self.cores {
+            cores.tick(Instant::now());
+        }
     }
 
     fn on_exit(&mut self) {

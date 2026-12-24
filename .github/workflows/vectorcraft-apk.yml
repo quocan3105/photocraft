@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: vectorcraft-apk-${{ github.ref }}
+  group: vectorcraft-${{ contains(github.event.head_commit.message, '[bench]') && 'bench' || 'build' }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -40,6 +40,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
+          components: rustfmt
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
@@ -47,6 +48,8 @@ jobs:
           cache-on-failure: true
       - name: Test the Android shell's platform-independent parts
         run: cargo test -p vectorcraft-android --lib
+      - name: Check their formatting
+        run: cargo fmt -p vectorcraft-android -- --check
 
   # Every compile error of the Android build at once, long before the optimised build ends.
   check-android:
@@ -96,8 +99,12 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
-      # What the Cortex-X2, A710 and A510 cores of the Snapdragon 8 Gen 1 all have.
-      CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: "-C target-feature=+neon,+fp16,+dotprod,+lse,+rcpc"
+      # What the Cortex-X2, A710 and A510 cores of the Snapdragon 8 Gen 1 all have, laid out for their nearest relative without
+      # SVE, which Android does not offer there. Then a smaller library: equal functions once, and packed relocations.
+      CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: >-
+        -C target-cpu=cortex-a78
+        -C link-arg=-Wl,--icf=all
+        -C link-arg=-Wl,--pack-dyn-relocs=relr
     steps:
       - name: Free disk space and add 16 GiB swap for the ThinLTO link
         shell: bash
