@@ -5,6 +5,8 @@ name: Android Tab S8 APK Build
 on:
   push:
     branches: [android-tab-s8]
+    # VectorCraft's build, which leaves PhotoCraft as it is.
+    paths-ignore: [".github/workflows/vectorcraft-apk.yml"]
   workflow_dispatch:
 
 permissions:
