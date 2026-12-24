@@ -4,7 +4,8 @@
 # repository's workflow runs.
 #
 # A push whose commit message holds [bench] times the app on an ARM64 machine instead (apps/vectorcraft-tablet-bench), and
-# one with [train] runs it as an Android program there, to record which code runs often, for the compiler.
+# one with [train] runs it as an Android program there, to record which code runs often, for the compiler. [profile] shows
+# where the time of the last timed bench goes.
 name: VectorCraft Tab S8 APK Build
 
 on:
@@ -18,13 +19,14 @@ permissions:
 concurrency:
   group: >-
     vectorcraft-${{ contains(github.event.head_commit.message, '[bench]') && 'bench'
-    || contains(github.event.head_commit.message, '[train]') && 'train' || 'build' }}-${{ github.ref }}
+    || contains(github.event.head_commit.message, '[train]') && 'train'
+    || contains(github.event.head_commit.message, '[profile]') && 'profile' || 'build' }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   # The file bridge, the input pipe's messages and the viewport lock, on the host: no Android needed.
   test-shell:
-    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') && !contains(github.event.head_commit.message, '[profile]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -56,7 +58,7 @@ jobs:
 
   # Every compile error of the Android build at once, long before the optimised build ends.
   check-android:
-    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') && !contains(github.event.head_commit.message, '[profile]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -96,7 +98,7 @@ jobs:
         run: cargo ndk -t arm64-v8a --platform 31 check -p vectorcraft-android --keep-going
 
   build-apk:
-    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') && !contains(github.event.head_commit.message, '[profile]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
@@ -323,21 +325,50 @@ jobs:
             [ -n "$scudo" ] && { echo "== scudo"; LD_PRELOAD="$scudo" "$bench"; }
             [ -n "$mimalloc" ] && { echo "== mimalloc"; LD_PRELOAD="$mimalloc" "$bench"; }
           done
+
+  profile:
+    if: ${{ contains(github.event.head_commit.message, '[profile]') }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [light/still, light/hover, light/draw, light/pan, heavy/pan, heavy/draw]
+    steps:
+      - name: Find the last bench
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=vectorcraft-tablet-bench&per_page=1" --jq '.artifacts[0].workflow_run.id')
+          gh run download "$id" -R "${{ github.repository }}" -n vectorcraft-tablet-bench
+          chmod +x vectorcraft-tablet-bench
+      - name: Install the profiler
+        run: |
+          sudo apt-get update -q >/dev/null
+          sudo apt-get install -yq "linux-tools-$(uname -r)" linux-tools-common libmimalloc2.0 >/dev/null || sudo apt-get install -yq linux-tools-azure libmimalloc2.0 >/dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+      # Without the names of inlined functions, which perf looks up one by one for hours.
       - name: Profile it
         run: |
-          bench=target/android-release/vectorcraft-tablet-bench
           mkdir -p profiles
-          for scenario in home/still light/still light/hover light/draw light/pan heavy/pan heavy/draw; do
-            name=${scenario//\//-}
-            perf record -q -F 1999 --call-graph fp -o perf.data "$bench" --only "$scenario" --seconds 8 || continue
-            perf report -i perf.data --no-children -g none --percent-limit 0.3 --sort comm,symbol 2>/dev/null | grep -v '^#' | grep -v '^$' > "profiles/$name-self.txt"
-            perf report -i perf.data --children -g none --percent-limit 0.8 --sort symbol 2>/dev/null | grep -v '^#' | grep -v '^$' > "profiles/$name-inclusive.txt"
-            echo "== $scenario"; head -n 25 "profiles/$name-self.txt" | cut -c1-200
-          done
+          mimalloc=$(find /usr/lib -name 'libmimalloc.so*' | head -n 1)
+          perf record -q -F 1999 --call-graph fp -o perf.data -- env LD_PRELOAD="$mimalloc" ./vectorcraft-tablet-bench --only "${{ matrix.scenario }}" --seconds 6
+          show() { grep -v '^#' | grep -v '^$' | cut -c1-400; }
+          thread=$(perf report -i perf.data --no-inline --no-children -g none --sort comm 2>/dev/null | show | head -n 5)
+          echo "$thread"
+          perf report -i perf.data --no-inline --no-children -g none --percent-limit 0.2 --sort comm,symbol 2>/dev/null | show > profiles/self.txt &
+          perf report -i perf.data --no-inline --children -g none --percent-limit 0.5 --sort comm,symbol 2>/dev/null | show > profiles/inclusive.txt &
+          perf report -i perf.data --no-inline --no-children -g caller,2,callee --max-stack 12 --percent-limit 1.5 --sort symbol 2>/dev/null | show > profiles/callers.txt &
+          wait
+          head -n 40 profiles/self.txt
+      - name: Name the scenario
+        run: echo "NAME=$(echo '${{ matrix.scenario }}' | tr / -)" >> "$GITHUB_ENV"
       - name: Keep the profiles
         uses: actions/upload-artifact@v4
         with:
-          name: profiles
+          name: profile-${{ env.NAME }}
           path: profiles/
           retention-days: 7
 
