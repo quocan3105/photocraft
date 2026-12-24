@@ -3,7 +3,8 @@
 # this again builds its newest commit. It publishes nothing: the APK is this run's artifact. Remove it once that
 # repository's workflow runs.
 #
-# A push whose commit message holds [bench] times the app on an ARM64 machine instead (apps/vectorcraft-tablet-bench).
+# A push whose commit message holds [bench] times the app on an ARM64 machine instead (apps/vectorcraft-tablet-bench), and
+# one with [train] runs it as an Android program there, to record which code runs often, for the compiler.
 name: VectorCraft Tab S8 APK Build
 
 on:
@@ -15,13 +16,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: vectorcraft-${{ contains(github.event.head_commit.message, '[bench]') && 'bench' || 'build' }}-${{ github.ref }}
+  group: >-
+    vectorcraft-${{ contains(github.event.head_commit.message, '[bench]') && 'bench'
+    || contains(github.event.head_commit.message, '[train]') && 'train' || 'build' }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   # The file bridge, the input pipe's messages and the viewport lock, on the host: no Android needed.
   test-shell:
-    if: ${{ !contains(github.event.head_commit.message, '[bench]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -53,7 +56,7 @@ jobs:
 
   # Every compile error of the Android build at once, long before the optimised build ends.
   check-android:
-    if: ${{ !contains(github.event.head_commit.message, '[bench]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -93,7 +96,7 @@ jobs:
         run: cargo ndk -t arm64-v8a --platform 31 check -p vectorcraft-android --keep-going
 
   build-apk:
-    if: ${{ !contains(github.event.head_commit.message, '[bench]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[bench]') && !contains(github.event.head_commit.message, '[train]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
@@ -337,3 +340,130 @@ jobs:
           name: profiles
           path: profiles/
           retention-days: 7
+
+  # The bench as an Android program: as the APK's code is compiled, and once more with counters. Cargo names each crate's
+  # functions after its features and profile, so both are the APK's: only the flags differ.
+  android-bench:
+    if: ${{ contains(github.event.head_commit.message, '[train]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: plain
+            flags: ""
+          - variant: counting
+            flags: "-Cprofile-generate=/data/local/tmp/profiles"
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: "-C target-cpu=cortex-a78 ${{ matrix.flags }}"
+    steps:
+      - name: Free disk space and add 16 GiB swap for the ThinLTO link
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc || true
+          size=$(( $(df --output=avail -B1G / | tail -n 1 | tr -dc '0-9') - 18 ))
+          if [ "$size" -gt 16 ]; then size=16; fi
+          if [ "$size" -ge 2 ]; then
+            sudo fallocate -l "${size}G" /craft-android-swap
+            sudo chmod 600 /craft-android-swap
+            sudo mkswap /craft-android-swap >/dev/null
+            sudo swapon /craft-android-swap
+          fi
+      - name: Check out VectorCraft
+        uses: actions/checkout@v4
+        with:
+          repository: quocan3105/vectorcraft
+          ref: android-tab-s8
+          persist-credentials: false
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      - name: Ensure the NDK
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          ndk="$sdk/ndk/27.2.12479018"
+          if [[ ! -d "$ndk" ]]; then
+            (yes || true) | "$sdk/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+      - name: Install Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: aarch64-linux-android
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: vectorcraft-android-bench-${{ matrix.variant }}
+          cache-on-failure: true
+      - name: Build the bench
+        env:
+          VECTORCRAFT_EMBED_FONTS: "1"
+        run: |
+          set -euo pipefail
+          limit=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) * 1024 - 2 * 1024 * 1024 * 1024 ))
+          group=/sys/fs/cgroup/craft-build
+          sudo mkdir -p "$group" && echo "$limit" | sudo tee "$group/memory.max" && echo $$ | sudo tee "$group/cgroup.procs" >/dev/null || echo "::warning::No memory limit for the compiler."
+          cargo ndk -t arm64-v8a --platform 31 build -p vectorcraft-android -p vectorcraft-tablet-bench --bin vectorcraft-tablet-bench --profile android-release
+          mkdir -p out
+          cp target/aarch64-linux-android/android-release/vectorcraft-tablet-bench "out/vectorcraft-tablet-bench-${{ matrix.variant }}"
+          # For a machine that has Android's C library but not its other system libraries: the NDK's, whose functions do nothing.
+          mkdir -p out/stubs
+          cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/31/"{libandroid,liblog}.so out/stubs/
+          ls -lh out
+          readelf --dynamic --wide "out/vectorcraft-tablet-bench-${{ matrix.variant }}" | grep NEEDED
+      - name: Keep the bench
+        uses: actions/upload-artifact@v4
+        with:
+          name: vectorcraft-tablet-bench-${{ matrix.variant }}
+          path: out/
+          retention-days: 14
+
+  train:
+    needs: android-bench
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - name: Get the bench that counts
+        uses: actions/download-artifact@v4
+        with:
+          name: vectorcraft-tablet-bench-counting
+          path: train
+      - name: Install Rust's profile tool
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: llvm-tools
+      # Android's program loader and C library, in the image Termux makes to test its packages.
+      - name: Run it with Android's C library
+        run: |
+          set -euo pipefail
+          chmod -R a+rwX train && chmod a+x train/vectorcraft-tablet-bench-counting && mkdir -m 777 train/profiles
+          docker run --rm --privileged --user 0 -v "$PWD/train:/train" --entrypoint /system/bin/sh termux/termux-docker:aarch64 -c '
+            ls /system/lib64
+            cd /train
+            export LD_LIBRARY_PATH=/system/lib64:/train/stubs HOME=/train TMPDIR=/train LLVM_PROFILE_FILE=/train/profiles/%p.profraw
+            ./vectorcraft-tablet-bench-counting --seconds 3'
+          ls -l train/profiles
+      - name: Merge the counters
+        run: |
+          set -euo pipefail
+          tool=$(find "$(rustc --print sysroot)" -name llvm-profdata | head -n 1)
+          "$tool" merge -o vectorcraft.profdata train/profiles/*.profraw
+          "$tool" show --topn=40 vectorcraft.profdata | cut -c1-200
+          ls -l vectorcraft.profdata
+      - name: Keep the profile
+        uses: actions/upload-artifact@v4
+        with:
+          name: vectorcraft-profdata
+          path: vectorcraft.profdata
+          retention-days: 90
