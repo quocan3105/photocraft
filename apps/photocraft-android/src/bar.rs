@@ -145,7 +145,8 @@ impl Bar {
         let area = Area::new(Id::unique("tablet_bar_fps")).pivot(egui::Align2::RIGHT_BOTTOM).fixed_pos(corner).constrain_to(canvas);
         area.interactable(false).order(Order::Foreground).show(ctx, |ui| {
             egui::Frame::NONE.fill(BACKGROUND).corner_radius(6).inner_margin(6).show(ui, |ui| {
-                ui.label(egui::RichText::new(text).monospace().size(11.0).color(Color32::from_rgb(135, 225, 160)));
+                // In one line: the area alone would wrap it at the width of the last frame's text.
+                ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(11.0).color(Color32::from_rgb(135, 225, 160))).extend());
             });
         });
     }
