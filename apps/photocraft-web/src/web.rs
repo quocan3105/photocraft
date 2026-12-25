@@ -1142,12 +1142,12 @@ impl WebShell {
         let perf = &self.app.perf;
         let backend = if perf.gpu_info.backend.is_empty() { "cpu" } else { perf.gpu_info.backend.as_str() };
         let path = if perf.gpu { "GPU" } else { "CPU" };
-        let fallback = perf.gpu_fallback.as_deref().unwrap_or("none");
         let dpr = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio());
-        let text = format!(
-            "{:.0} FPS | UI {:.1}ms | Comp {:.1}ms Up {:.1}ms ({}) | {} [{}] | {dpr:.2}x | fb: {}",
-            self.smoothed_fps, perf.ui_ms, perf.composite_ms, perf.upload_ms, perf.last_refresh, path, backend, fallback
-        );
+        let text = if let Some(fb) = perf.gpu_fallback.as_deref().filter(|s| !s.is_empty()) {
+            format!("{:.0} FPS · UI {:.1}ms · Comp {:.1}ms · {}[{}] · {dpr:.2}x · fb:{fb}", self.smoothed_fps, perf.ui_ms, perf.composite_ms, path, backend)
+        } else {
+            format!("{:.0} FPS · UI {:.1}ms · Comp {:.1}ms · {}[{}] · {dpr:.2}x", self.smoothed_fps, perf.ui_ms, perf.composite_ms, path, backend)
+        };
         egui::Area::new(egui::Id::unique("photocraft_web_perf_hud"))
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -28.0))
             .interactable(false)
