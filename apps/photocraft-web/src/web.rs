@@ -68,6 +68,7 @@ pub fn start() {
         let show_perf_hud = q.trim_start_matches('?').split('&').any(|kv| kv == "perf" || kv == "perf=1");
         let spen_eraser = query_param(&q, "spen").is_some_and(|v| v.eq_ignore_ascii_case("eraser"));
         let initial_lock = crate::viewport_lock::ViewportLock::from_query(&q);
+        apply_dpr_override(&q);
         let ipad = is_ipad_like();
         let android = is_android();
         // `?free-mb=N`: the memory gates and the low-memory warning see only N MiB (diagnostics).
@@ -151,7 +152,8 @@ pub fn start() {
                             None,
                         );
                     }
-                    listen_pen(&pen_target, app.stylus.feed.clone(), spen_eraser);
+                    let gesture_queue = Rc::new(Cell::new(None));
+                    listen_pen(&pen_target, app.stylus.feed.clone(), spen_eraser, gesture_queue.clone(), cc.egui_ctx.clone());
                     listen_contextmenu(&pen_target);
                     listen_magic_keyboard();
                     listen_fullscreen_keyboard_lock();
@@ -179,6 +181,9 @@ pub fn start() {
                     if android {
                         guard_android_back(unsaved.clone());
                     }
+                    let autosave_state = Rc::new(std::cell::RefCell::new(AutosaveState::default()));
+                    let flush_requested = Rc::new(Cell::new(false));
+                    install_autosave_hooks(autosave_state.clone(), flush_requested.clone(), cc.egui_ctx.clone());
                     Ok(Box::new(WebShell {
                         pasted,
                         app,
@@ -198,6 +203,11 @@ pub fn start() {
                         last_frame_ms: 0.0,
                         smoothed_fps: 0.0,
                         viewport_lock: initial_lock,
+                        gesture_queue,
+                        autosave_state,
+                        autosave_schedule: crate::indexed_autosave::AutosaveSchedule::default(),
+                        autosave_flush_requested: flush_requested,
+                        autosave_had_unsaved: false,
                     }))
                 }),
             )
@@ -209,6 +219,26 @@ pub fn start() {
             }
         }
     });
+}
+
+/// Optional `?dpr=<0.75..2.5>` backing-store density cap applied before eframe initializes.
+/// On iPad Pro 2020 (native 2x Retina, 120 Hz), `?dpr=1.5` cuts shaded framebuffer pixels by 44%
+/// while keeping exact CSS-pixel pointer & Apple Pencil coordinates.
+fn apply_dpr_override(q: &str) {
+    let Some(raw) = query_param(q, "dpr").and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.75 && *v <= 2.5) else {
+        return;
+    };
+    let Some(window) = web_sys::window() else { return };
+    let native = window.device_pixel_ratio();
+    let clamped = raw.min(native.max(1.0));
+    let desc = js_sys::Object::new();
+    let getter = wasm_bindgen::closure::Closure::<dyn Fn() -> f64>::new(move || clamped);
+    let _ = js_sys::Reflect::set(&desc, &"get".into(), getter.as_ref());
+    let _ = js_sys::Reflect::set(&desc, &"configurable".into(), &wasm_bindgen::JsValue::TRUE);
+    if js_sys::Reflect::define_property(&window, &"devicePixelRatio".into(), &desc).unwrap_or(false) {
+        getter.forget();
+        log::info!("photocraft-web: devicePixelRatio capped to {clamped:.2}x (native {native:.2}x)");
+    }
 }
 
 /// Pair the canvas keydown with the logical key eframe resolves synchronously.
@@ -248,38 +278,111 @@ fn listen_for_search(canvas: &web_sys::HtmlCanvasElement, bindings: Rc<Cell<Find
     eframe::WebOptions { should_stop_propagation, ..options }
 }
 
-/// Pen pressure, tilt, twist and the eraser button from Pointer Events (eframe forwards none of
-/// them for pens) into the app's stylus feed, plus palm rejection while an Apple Pencil is down
-/// and canvas focus restore after a stroke so Magic Keyboard shortcuts keep working.
-///
-/// Uses passive listeners on high-frequency `pointermove` events so Safari's compositor never
-/// stalls waiting for synchronous JS/WASM on every pointer move; capture + non-passive is limited
-/// to `pointerdown` and `touchstart`/`touchmove` solely for active palm rejection.
-fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::stylus::StylusFeed, spen_eraser: bool) {
+/// Quick multi-finger tap gesture emitted into `raw_input_hook`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TouchShortcut {
+    Undo,
+    Redo,
+}
+
+/// True when a DOM `TouchEvent` contains at least one Apple Pencil / stylus touch
+/// (`Touch.touchType === "stylus"` on iPadOS Safari).
+fn touch_event_has_stylus(e: &web_sys::TouchEvent) -> bool {
+    let Ok(list) = js_sys::Reflect::get(e, &"changedTouches".into()) else { return false };
+    let len = js_sys::Reflect::get(&list, &"length".into()).ok().and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+    for i in 0..len {
+        if let Ok(touch) = js_sys::Reflect::get_u32(&list, i)
+            && js_sys::Reflect::get(&touch, &"touchType".into()).ok().and_then(|v| v.as_string()).as_deref() == Some("stylus")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Count active touches (`e.touches.length`) and return first touch `(clientX, clientY)` via Reflect.
+fn touch_list_summary(e: &web_sys::TouchEvent, prop: &str) -> (u32, Option<(f64, f64)>) {
+    let Ok(list) = js_sys::Reflect::get(e, &prop.into()) else { return (0, None) };
+    let len = js_sys::Reflect::get(&list, &"length".into()).ok().and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+    let first = (len > 0).then(|| {
+        let t = js_sys::Reflect::get_u32(&list, 0).ok()?;
+        let x = js_sys::Reflect::get(&t, &"clientX".into()).ok()?.as_f64()?;
+        let y = js_sys::Reflect::get(&t, &"clientY".into()).ok()?.as_f64()?;
+        Some((x, y))
+    }).flatten();
+    (len, first)
+}
+
+/// Push a single pen sample from `e` into `feed`.
+fn push_pen_sample(
+    e: &web_sys::PointerEvent,
+    ty: &str,
+    spen_eraser: bool,
+    rotation_state: &Cell<crate::pen_rotation::RotationTracker>,
+    feed: &photocraft_ui_egui::stylus::StylusFeed,
+) {
     use photocraft_ui_egui::stylus::PenSample;
+    let rotation = e.twist() as f32;
+    let mut tracker = rotation_state.get();
+    let rotation_available = if ty != "pointercancel" && ty != "pointerleave" {
+        tracker.observe(e.pointer_id(), e.twist())
+    } else {
+        tracker.clear();
+        None
+    };
+    rotation_state.set(tracker);
+    // W3C Pointer Events: `buttons` bit 5 (32) is eraser; on Android S Pen `?spen=eraser`
+    // also maps the side barrel button (`buttons` bit 1 = 2) to the Eraser tool.
+    let eraser = (e.buttons() & 32 != 0) || (spen_eraser && (e.buttons() & 2 != 0));
+    feed.set(Some(PenSample {
+        rotation_available,
+        pressure: e.pressure(),
+        tilt_x: e.tilt_x() as f32,
+        tilt_y: e.tilt_y() as f32,
+        rotation,
+        eraser,
+    }));
+}
+
+/// Pen pressure, tilt, twist, 240 Hz coalesced samples, and the eraser button from Pointer Events
+/// into the app's stylus feed, plus stylus-safe palm rejection (with 350 ms grace window) and
+/// 2-finger tap Undo / 3-finger tap Redo gestures on iPadOS & Android tablets.
+///
+/// Uses capture + passive on `pointermove` so `StylusFeed` updates *before* eframe's bubble
+/// handler (zero 1-sample lag) without stalling Safari's compositor.
+fn listen_pen(
+    target: &web_sys::HtmlCanvasElement,
+    feed: photocraft_ui_egui::stylus::StylusFeed,
+    spen_eraser: bool,
+    gestures: Rc<Cell<Option<TouchShortcut>>>,
+    ctx: egui::Context,
+) {
     use wasm_bindgen::closure::Closure;
     let rotation_state = Rc::new(Cell::new(crate::pen_rotation::RotationTracker::default()));
     let pen_active = Rc::new(Cell::new(false));
+    let pen_last_ms = Rc::new(Cell::new(-10_000.0_f64));
     let active_opts = web_sys::AddEventListenerOptions::new();
     active_opts.set_capture(true);
     active_opts.set_passive(false);
-    let passive_opts = web_sys::AddEventListenerOptions::new();
-    passive_opts.set_capture(false);
-    passive_opts.set_passive(true);
+    let capture_passive_opts = web_sys::AddEventListenerOptions::new();
+    capture_passive_opts.set_capture(true);
+    capture_passive_opts.set_passive(true);
 
     for kind in ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerleave"] {
         let feed = feed.clone();
         let rotation_state = rotation_state.clone();
         let pen_active = pen_active.clone();
+        let pen_last_ms = pen_last_ms.clone();
         let canvas = target.clone();
-        let is_capture = kind == "pointerdown";
+        let is_down = kind == "pointerdown";
         let cb = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |e: web_sys::PointerEvent| {
             let ty = e.type_();
             let ptype = e.pointer_type();
+            let now = js_sys::Date::now();
             if ptype == "touch" {
-                // Palm rejection: drop resting-palm touch start while Apple Pencil / S Pen is active.
-                if pen_active.get() {
-                    if is_capture {
+                let recent_pen = pen_active.get() || (now - pen_last_ms.get() < 350.0);
+                if recent_pen {
+                    if is_down {
                         e.stop_immediate_propagation();
                         if e.cancelable() {
                             e.prevent_default();
@@ -298,6 +401,7 @@ fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::sty
                 }
                 return;
             }
+            pen_last_ms.set(now);
             if ty == "pointerdown" {
                 pen_active.set(true);
             } else if matches!(ty.as_str(), "pointerup" | "pointercancel" | "pointerleave") {
@@ -311,52 +415,114 @@ fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::sty
                 return;
             }
             // Keep S Pen Air View hover alive without clearing the pen cursor when buttons == 0.
-            let hovering = ty == "pointermove" && e.buttons() == 0;
-            let pen = e.buttons() != 0 && ty != "pointercancel" && ty != "pointerleave";
-            if hovering {
+            if ty == "pointermove" && e.buttons() == 0 {
                 return;
             }
-            // The spec requires unsupported twist to be zero. Only a valid nonzero report
-            // establishes the current pointer; retain later zero readings until it leaves/ends.
-            let rotation = e.twist() as f32;
-            let mut tracker = rotation_state.get();
-            let rotation_available = if ty != "pointercancel" && ty != "pointerleave" {
-                tracker.observe(e.pointer_id(), e.twist())
-            } else {
-                tracker.clear();
-                None
-            };
-            rotation_state.set(tracker);
-            // W3C Pointer Events: `buttons` bit 5 (32) is eraser; on Android S Pen `?spen=eraser`
-            // also maps the side barrel button (`buttons` bit 1 = 2) to the Eraser tool.
-            let eraser = (e.buttons() & 32 != 0) || (spen_eraser && (e.buttons() & 2 != 0));
-            feed.set(pen.then(|| PenSample {
-                rotation_available,
-                pressure: e.pressure(),
-                tilt_x: e.tilt_x() as f32,
-                tilt_y: e.tilt_y() as f32,
-                rotation,
-                eraser,
-            }));
+            let pen = e.buttons() != 0 && ty != "pointercancel" && ty != "pointerleave";
+            if !pen {
+                feed.set(None);
+                return;
+            }
+            // Feed 240 Hz Apple Pencil 2 coalesced samples when available (Safari 17+ / Chrome).
+            if ty == "pointermove" && js_sys::Reflect::has(&e, &"getCoalescedEvents".into()).unwrap_or(false) {
+                let coalesced = e.get_coalesced_events();
+                if coalesced.length() > 0 {
+                    for sample in coalesced.iter() {
+                        if let Ok(ce) = sample.dyn_into::<web_sys::PointerEvent>() {
+                            push_pen_sample(&ce, &ty, spen_eraser, &rotation_state, &feed);
+                        }
+                    }
+                    return;
+                }
+            }
+            push_pen_sample(&e, &ty, spen_eraser, &rotation_state, &feed);
         });
-        let opts = if is_capture { &active_opts } else { &passive_opts };
+        let opts = if is_down { &active_opts } else { &capture_passive_opts };
         if target.add_event_listener_with_callback_and_add_event_listener_options(kind, cb.as_ref().unchecked_ref(), opts).is_ok() {
             cb.forget();
         }
     }
 
-    // Drop paired DOM touch events from a resting palm while S Pen / Apple Pencil is down.
-    for kind in ["touchstart", "touchmove"] {
+    // Drop paired DOM touch events ONLY from direct finger/palm touches while Apple Pencil / S Pen is
+    // active (or within the 350 ms grace window), never blocking the stylus's own touch events.
+    // Also detects quick 2-finger tap (Undo) and 3-finger tap (Redo) on the canvas.
+    let tap_start_ms = Rc::new(Cell::new(0.0_f64));
+    let tap_max_fingers = Rc::new(Cell::new(0_u32));
+    let tap_origin = Rc::new(Cell::new(None::<(f64, f64)>));
+    let tap_moved = Rc::new(Cell::new(false));
+
+    for kind in ["touchstart", "touchmove", "touchend", "touchcancel"] {
         let pen_active = pen_active.clone();
+        let pen_last_ms = pen_last_ms.clone();
+        let tap_start_ms = tap_start_ms.clone();
+        let tap_max_fingers = tap_max_fingers.clone();
+        let tap_origin = tap_origin.clone();
+        let tap_moved = tap_moved.clone();
+        let gestures = gestures.clone();
+        let ctx = ctx.clone();
+        let is_cancel_kind = matches!(kind, "touchstart" | "touchmove");
         let cb = Closure::<dyn FnMut(web_sys::TouchEvent)>::new(move |e: web_sys::TouchEvent| {
-            if pen_active.get() {
-                e.stop_immediate_propagation();
-                if e.cancelable() {
-                    e.prevent_default();
+            let now = js_sys::Date::now();
+            if touch_event_has_stylus(&e) {
+                tap_max_fingers.set(0);
+                return;
+            }
+            let recent_pen = pen_active.get() || (now - pen_last_ms.get() < 350.0);
+            if recent_pen {
+                tap_max_fingers.set(0);
+                if is_cancel_kind {
+                    e.stop_immediate_propagation();
+                    if e.cancelable() {
+                        e.prevent_default();
+                    }
+                }
+                return;
+            }
+            let (active_count, first_pos) = touch_list_summary(&e, "touches");
+            match e.type_().as_str() {
+                "touchstart" => {
+                    if tap_max_fingers.get() == 0 {
+                        tap_start_ms.set(now);
+                        tap_origin.set(first_pos);
+                        tap_moved.set(false);
+                    }
+                    if active_count > tap_max_fingers.get() {
+                        tap_max_fingers.set(active_count);
+                    }
+                }
+                "touchmove" => {
+                    if let (Some((x0, y0)), Some((x1, y1))) = (tap_origin.get(), first_pos)
+                        && ((x1 - x0).hypot(y1 - y0) > 16.0)
+                    {
+                        tap_moved.set(true);
+                    }
+                }
+                "touchend" => {
+                    if active_count == 0 {
+                        let max_f = tap_max_fingers.replace(0);
+                        let dt = now - tap_start_ms.get();
+                        if !tap_moved.get() && (15.0..=280.0).contains(&dt) {
+                            let shortcut = match max_f {
+                                2 => Some(TouchShortcut::Undo),
+                                3 => Some(TouchShortcut::Redo),
+                                _ => None,
+                            };
+                            if let Some(s) = shortcut {
+                                gestures.set(Some(s));
+                                ctx.request_repaint();
+                            }
+                        }
+                        tap_origin.set(None);
+                    }
+                }
+                _ => {
+                    tap_max_fingers.set(0);
+                    tap_origin.set(None);
                 }
             }
         });
-        if target.add_event_listener_with_callback_and_add_event_listener_options(kind, cb.as_ref().unchecked_ref(), &active_opts).is_ok() {
+        let opts = if is_cancel_kind { &active_opts } else { &capture_passive_opts };
+        if target.add_event_listener_with_callback_and_add_event_listener_options(kind, cb.as_ref().unchecked_ref(), opts).is_ok() {
             cb.forget();
         }
     }
@@ -682,6 +848,66 @@ async fn fetch_bytes(url: &str, integrity: Option<&str>) -> Result<Vec<u8>, Stri
     Ok(js_sys::Uint8Array::new(&body).to_vec())
 }
 
+/// Shared async state between `indexed_autosave` tasks and `WebShell`.
+#[derive(Default)]
+struct AutosaveState {
+    db: Option<web_sys::IdbDatabase>,
+    recovery: Option<crate::indexed_autosave::SavedSummary>,
+    recovering: bool,
+    save_finished: Option<bool>,
+}
+
+/// Opens `photocraft.autosave` in the background (zero startup latency), probes for a recovery
+/// summary, and hooks `visibilitychange` (hidden) + `pagehide` so dirty documents flush before
+/// iPadOS Safari JetSam can freeze or terminate the tab.
+fn install_autosave_hooks(
+    state: Rc<std::cell::RefCell<AutosaveState>>,
+    flush_requested: Rc<Cell<bool>>,
+    ctx: egui::Context,
+) {
+    use wasm_bindgen::closure::Closure;
+    let state_open = state.clone();
+    let ctx_open = ctx.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        match crate::indexed_autosave::open_and_probe().await {
+            Ok((db, summary)) => {
+                let mut s = state_open.borrow_mut();
+                s.db = Some(db);
+                if summary.is_some() {
+                    s.recovery = summary;
+                    ctx_open.request_repaint();
+                }
+            }
+            Err(e) => log::debug!("photocraft-web: autosave IDB unavailable: {e}"),
+        }
+    });
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        let doc_check = doc.clone();
+        let flag = flush_requested.clone();
+        let wake = ctx.clone();
+        let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            if doc_check.hidden() {
+                flag.set(true);
+                wake.request_repaint();
+            }
+        });
+        if doc.add_event_listener_with_callback("visibilitychange", cb.as_ref().unchecked_ref()).is_ok() {
+            cb.forget();
+        }
+    }
+    if let Some(w) = web_sys::window() {
+        let flag = flush_requested;
+        let wake = ctx;
+        let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            flag.set(true);
+            wake.request_repaint();
+        });
+        if w.add_event_listener_with_callback("pagehide", cb.as_ref().unchecked_ref()).is_ok() {
+            cb.forget();
+        }
+    }
+}
+
 /// Wraps the app to read dropped files asynchronously (browsers can't read them synchronously,
 /// so the app's own drop path can't handle them) and feed them through the inboxes.
 struct WebShell {
@@ -710,6 +936,11 @@ struct WebShell {
     last_frame_ms: f64,
     smoothed_fps: f64,
     viewport_lock: crate::viewport_lock::ViewportLock,
+    gesture_queue: Rc<Cell<Option<TouchShortcut>>>,
+    autosave_state: Rc<std::cell::RefCell<AutosaveState>>,
+    autosave_schedule: crate::indexed_autosave::AutosaveSchedule,
+    autosave_flush_requested: Rc<Cell<bool>>,
+    autosave_had_unsaved: bool,
 }
 
 impl WebShell {
@@ -746,6 +977,110 @@ impl WebShell {
             });
         }
         self.unsaved.store(self.app.has_unsaved_work() || self.presets.unsaved(), Ordering::Relaxed);
+    }
+
+    /// Persist active dirty document snapshot to IndexedDB while idle or on backgrounding.
+    fn step_autosave(&mut self, ctx: &egui::Context) {
+        let (db, finished) = {
+            let mut s = self.autosave_state.borrow_mut();
+            (s.db.clone(), s.save_finished.take())
+        };
+        if let Some(ok) = finished {
+            self.autosave_schedule.finish(ok);
+        }
+        let Some(db) = db else { return };
+        let has_unsaved = self.app.has_unsaved_work();
+        if !has_unsaved {
+            if self.autosave_had_unsaved {
+                self.autosave_had_unsaved = false;
+                self.autosave_schedule.reset();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let _ = crate::indexed_autosave::clear_snapshot(&db).await;
+                });
+            }
+            return;
+        }
+        self.autosave_had_unsaved = true;
+        let force_now = self.autosave_flush_requested.replace(false);
+        // Never stall an active brush stroke unless the tab is being hidden right now.
+        if !force_now && ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let key = self.app.session.active().map(|st| (st.doc.id.0, st.revision));
+        let now_ms = photocraft_ui_egui::gpu_canvas::now_ms();
+        if !self.autosave_schedule.poll(key, true, now_ms, force_now) {
+            return;
+        }
+        let Some(key) = key else { return };
+        // Respect iPad 6 GB RAM headroom before serializing a `.pcraft` snapshot.
+        if photocraft_raster::headroom::ensure(64 << 20).is_err() {
+            return;
+        }
+        let Some(st) = self.app.session.active() else { return };
+        let filename = crate::indexed_autosave::recovery_filename(&st.doc.name);
+        let bytes = match photocraft_io::export(&st.doc, &filename, &photocraft_io::ExportOptions::default()) {
+            Ok(out) if out.bytes.len() <= crate::indexed_autosave::MAX_SNAPSHOT_BYTES => out.bytes,
+            Ok(_) => {
+                self.autosave_schedule.begin(key, now_ms);
+                self.autosave_schedule.finish(true);
+                return;
+            }
+            Err(e) => {
+                log::warn!("photocraft-web: autosave export skipped: {e}");
+                return;
+            }
+        };
+        self.autosave_schedule.begin(key, now_ms);
+        let state = self.autosave_state.clone();
+        let wake = ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let ok = crate::indexed_autosave::save_snapshot(&db, &filename, &bytes).await.is_ok();
+            state.borrow_mut().save_finished = Some(ok);
+            wake.request_repaint();
+        });
+    }
+
+    fn draw_recovery_banner(&mut self, ui: &mut egui::Ui) {
+        let (summary, recovering, db) = {
+            let s = self.autosave_state.borrow();
+            (s.recovery.clone(), s.recovering, s.db.clone())
+        };
+        let Some(summary) = summary else { return };
+        egui::Panel::top("photocraft_autosave_recovery").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mb = summary.bytes_len as f64 / (1024.0 * 1024.0);
+                ui.label(format!("Tìm thấy bản tự lưu trước đó: {} ({mb:.1} MB)", summary.name));
+                if !recovering && ui.button("Khôi phục").clicked() {
+                    if let Some(db) = db.clone() {
+                        self.autosave_state.borrow_mut().recovering = true;
+                        let inbox = self.inbox.clone();
+                        let state = self.autosave_state.clone();
+                        let wake = ui.ctx().clone();
+                        wasm_bindgen_futures::spawn_local(async move {
+                            match crate::indexed_autosave::load_bytes(&db).await {
+                                Ok((name, bytes)) => {
+                                    inbox.lock().unwrap_or_else(PoisonError::into_inner).push((name, bytes));
+                                    let _ = crate::indexed_autosave::clear_snapshot(&db).await;
+                                }
+                                Err(e) => log::warn!("photocraft-web: failed to load recovery snapshot: {e}"),
+                            }
+                            let mut s = state.borrow_mut();
+                            s.recovery = None;
+                            s.recovering = false;
+                            wake.request_repaint();
+                        });
+                    }
+                }
+                if ui.button("Bỏ qua").clicked() {
+                    self.autosave_state.borrow_mut().recovery = None;
+                    if let Some(db) = db {
+                        wasm_bindgen_futures::spawn_local(async move {
+                            let _ = crate::indexed_autosave::clear_snapshot(&db).await;
+                        });
+                    }
+                }
+            });
+        });
     }
 
     /// Fetches the served families asked for (picked in a font menu, or needed by a layout) and
@@ -808,11 +1143,12 @@ impl WebShell {
         let backend = if perf.gpu_info.backend.is_empty() { "cpu" } else { perf.gpu_info.backend.as_str() };
         let path = if perf.gpu { "GPU" } else { "CPU" };
         let fallback = perf.gpu_fallback.as_deref().unwrap_or("none");
+        let dpr = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio());
         let text = format!(
-            "{:.0} FPS | UI {:.1}ms (max {:.1}) | Comp {:.1}ms Up {:.1}ms ({}) | {} [{}] | fb: {}",
-            self.smoothed_fps, perf.ui_ms, perf.ui_max_ms, perf.composite_ms, perf.upload_ms, perf.last_refresh, path, backend, fallback
+            "{:.0} FPS | UI {:.1}ms | Comp {:.1}ms Up {:.1}ms ({}) | {} [{}] | {dpr:.2}x | fb: {}",
+            self.smoothed_fps, perf.ui_ms, perf.composite_ms, perf.upload_ms, perf.last_refresh, path, backend, fallback
         );
-        egui::Area::new(egui::Id::new("photocraft_web_perf_hud"))
+        egui::Area::new(egui::Id::unique("photocraft_web_perf_hud"))
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -28.0))
             .interactable(false)
             .order(egui::Order::Foreground)
@@ -820,9 +1156,14 @@ impl WebShell {
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgba_unmultiplied(16, 18, 22, 210))
                     .corner_radius(egui::CornerRadius::same(6))
-                    .inner_margin(egui::Margin::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(text).monospace().size(11.0).color(egui::Color32::from_rgb(135, 225, 160)));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text).monospace().size(11.0).color(egui::Color32::from_rgb(135, 225, 160)),
+                            )
+                            .extend(),
+                        );
                     });
             });
     }
@@ -831,6 +1172,29 @@ impl WebShell {
 impl eframe::App for WebShell {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.pasted.borrow_mut().begin_frame(raw_input.events.iter().filter(|e| matches!(e, egui::Event::Paste(_))).count());
+        if self.viewport_lock.blocks_zoom() {
+            raw_input.events.retain(|ev| match ev {
+                egui::Event::Zoom(_) => false,
+                egui::Event::MouseWheel { modifiers, .. } if modifiers.ctrl || modifiers.command || modifiers.mac_cmd => false,
+                _ => true,
+            });
+        }
+        if let Some(shortcut) = self.gesture_queue.take() {
+            let mods = egui::Modifiers {
+                command: true,
+                mac_cmd: is_ipad_like(),
+                ctrl: !is_ipad_like(),
+                shift: shortcut == TouchShortcut::Redo,
+                alt: false,
+            };
+            raw_input.events.push(egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: Some(egui::Key::Z),
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            });
+        }
         // A tap reaches eframe as Pointer Events and Touch Events: keep one press per tap, or the
         // twin press closes the menu the first one opened (#2095).
         photocraft_ui_egui::touch_twins::drop_twins(ctx, raw_input);
@@ -892,9 +1256,11 @@ impl eframe::App for WebShell {
         self.serve_fonts(ctx);
         self.app.logic_frame(ctx, frame);
         self.save_presets(ctx);
+        self.step_autosave(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.draw_recovery_banner(ui);
         // Only while a change is unsaved. Storage the browser denies from the start (a
         // sandboxed iframe, blocked site data) loses nothing until the first change, and that
         // change brings the banner with the reason.
@@ -950,7 +1316,6 @@ impl eframe::App for WebShell {
         });
         self.viewport_lock.ui(ui.ctx(), current_view);
         self.show_perf_overlay(ui.ctx());
-        self.save_presets(ui.ctx());
     }
 }
 
@@ -1058,20 +1423,18 @@ fn save_local_preferences(text: &str) -> Result<(), String> {
     storage.set_item(PREFS_KEY, &ordinary.to_string()).map_err(|e| format!("{e:?}"))
 }
 
-/// Trigger a browser download of `bytes` named after the last component of `path`.
-fn download(path: &str, bytes: &[u8]) -> Result<(), String> {
+fn anchor_download(name: &str, mime: &str, bytes: &[u8]) -> Result<(), String> {
     let js = |e: wasm_bindgen::JsValue| format!("{e:?}");
-    let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "photocraft".into());
     let window = web_sys::window().ok_or("no window")?;
     let document = window.document().ok_or("no document")?;
     let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
     let opts = web_sys::BlobPropertyBag::new();
-    opts.set_type(mime_for(&name));
+    opts.set_type(mime);
     let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).map_err(js)?;
     let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(js)?;
     let a: web_sys::HtmlAnchorElement = document.create_element("a").map_err(js)?.dyn_into().map_err(|_| "not an anchor")?;
     a.set_href(&url);
-    a.set_download(&name);
+    a.set_download(name);
     a.style().set_property("display", "none").map_err(js)?;
     let body = document.body().ok_or("no body")?;
     body.append_child(&a).map_err(js)?;
@@ -1082,6 +1445,64 @@ fn download(path: &str, bytes: &[u8]) -> Result<(), String> {
         web_sys::Url::revoke_object_url(&url).ok();
     });
     window.set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), 10_000).map_err(js)?;
+    Ok(())
+}
+
+/// On iPadOS Safari, try `navigator.share({ files })` so exported images/documents can save
+/// directly to Apple Photos, Files, or AirDrop; falls back to `<a download>` on non-cancel failure.
+fn try_ipad_share(name: &str, mime: &str, bytes: &[u8]) -> bool {
+    if !is_ipad_like() {
+        return false;
+    }
+    let Some(w) = web_sys::window() else { return false };
+    let nav = w.navigator();
+    let Ok(share_fn) = js_sys::Reflect::get(&nav, &"share".into()).and_then(|v| v.dyn_into::<js_sys::Function>()) else {
+        return false;
+    };
+    let Ok(can_share_fn) = js_sys::Reflect::get(&nav, &"canShare".into()).and_then(|v| v.dyn_into::<js_sys::Function>()) else {
+        return false;
+    };
+    let Ok(file_ctor) = js_sys::Reflect::get(&w, &"File".into()).and_then(|v| v.dyn_into::<js_sys::Function>()) else {
+        return false;
+    };
+    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
+    let bag = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&bag, &"type".into(), &mime.into());
+    let ctor_args = js_sys::Array::of3(&parts, &name.into(), &bag);
+    let Ok(file) = js_sys::Reflect::construct(&file_ctor, &ctor_args) else {
+        return false;
+    };
+    let files = js_sys::Array::of1(&file);
+    let payload = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&payload, &"files".into(), &files);
+    let _ = js_sys::Reflect::set(&payload, &"title".into(), &name.into());
+    if !can_share_fn.call1(&nav, &payload).ok().and_then(|v| v.as_bool()).unwrap_or(false) {
+        return false;
+    }
+    let Ok(promise) = share_fn.call1(&nav, &payload).and_then(|v| v.dyn_into::<js_sys::Promise>()) else {
+        return false;
+    };
+    let fallback_name = name.to_string();
+    let fallback_mime = mime.to_string();
+    let fallback_bytes = bytes.to_vec();
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Err(err) = wasm_bindgen_futures::JsFuture::from(promise).await {
+            let err_name = js_sys::Reflect::get(&err, &"name".into()).ok().and_then(|v| v.as_string()).unwrap_or_default();
+            if err_name != "AbortError" {
+                let _ = anchor_download(&fallback_name, &fallback_mime, &fallback_bytes);
+            }
+        }
+    });
+    true
+}
+
+/// Trigger a browser download (or native iPadOS Share Sheet) of `bytes` named after `path`.
+fn download(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "photocraft".into());
+    let mime = mime_for(&name);
+    if !try_ipad_share(&name, mime, bytes) {
+        anchor_download(&name, mime, bytes)?;
+    }
     Ok(())
 }
 

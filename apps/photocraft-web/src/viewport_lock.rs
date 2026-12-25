@@ -51,6 +51,10 @@ impl ViewportLock {
         lock
     }
 
+    pub(crate) fn blocks_zoom(&self) -> bool {
+        self.lock_zoom || self.lock_view
+    }
+
     /// Enforces active locks onto `view` (rotation in degrees, zoom, and center).
     pub(crate) fn enforce(&mut self, view: &mut View) {
         if self.lock_view {
@@ -83,8 +87,8 @@ impl ViewportLock {
         let idle_fill = egui::Color32::from_rgba_unmultiplied(32, 35, 42, 225);
         let text_col = egui::Color32::from_rgb(235, 240, 248);
 
-        egui::Area::new(egui::Id::new("photocraft_viewport_lock_bar"))
-            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -28.0))
+        egui::Area::new(egui::Id::unique("photocraft_viewport_lock_bar"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -28.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::NONE
@@ -95,7 +99,7 @@ impl ViewportLock {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let angle_label = if self.lock_angle {
-                                format!("🔒 {:.0}° ▾", wrap_deg(self.angle_deg))
+                                format!("● {:.0}° ▾", wrap_deg(self.angle_deg))
                             } else {
                                 let cur = current.map_or(0.0, |(r, _, _)| wrap_deg(r));
                                 format!("Góc {:.0}° ▾", cur)
@@ -106,9 +110,9 @@ impl ViewportLock {
                                 self.angle_popup = !self.angle_popup;
                             }
 
-                            let zoom_label = if self.lock_zoom || self.lock_view { "🔒 Zoom" } else { "Zoom" };
+                            let zoom_label = if self.blocks_zoom() { "● Zoom" } else { "Zoom" };
                             let zoom_btn = egui::Button::new(egui::RichText::new(zoom_label).size(11.5).color(text_col))
-                                .fill(if self.lock_zoom || self.lock_view { active_fill } else { idle_fill });
+                                .fill(if self.blocks_zoom() { active_fill } else { idle_fill });
                             if ui.add(zoom_btn).clicked() {
                                 if self.lock_view {
                                     self.lock_view = false;
@@ -118,7 +122,7 @@ impl ViewportLock {
                                 self.locked_zoom = if self.lock_zoom { current.map(|(_, z, _)| z) } else { None };
                             }
 
-                            let view_label = if self.lock_view { "🔒 Khung" } else { "Khung" };
+                            let view_label = if self.lock_view { "● Khung" } else { "Khung" };
                             let view_btn = egui::Button::new(egui::RichText::new(view_label).size(11.5).color(text_col))
                                 .fill(if self.lock_view { active_fill } else { idle_fill });
                             if ui.add(view_btn).clicked() {
@@ -140,8 +144,8 @@ impl ViewportLock {
             });
 
         if self.angle_popup {
-            egui::Area::new(egui::Id::new("photocraft_viewport_lock_angle_popup"))
-                .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -64.0))
+            egui::Area::new(egui::Id::unique("photocraft_viewport_lock_angle_popup"))
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -64.0))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     egui::Frame::NONE

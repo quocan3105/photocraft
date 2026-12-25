@@ -75,8 +75,11 @@ jobs:
           trap 'mv -f apps/photocraft-web/index.html.orig apps/photocraft-web/index.html' EXIT
           sed -i 's| data-wasm-opt-params="--converge"||' apps/photocraft-web/index.html
           (cd apps/photocraft-web && trunk build --release)
-          mkdir -p dist/release/stage/photocraft-web-ipad
+          mkdir -p dist/release/stage/photocraft-web-ipad/fonts
           cp -R dist/web/. dist/release/stage/photocraft-web-ipad/
+          if [ ! -f dist/release/stage/photocraft-web-ipad/fonts/manifest.txt ]; then
+            printf '# Optional served fonts manifest\n' > dist/release/stage/photocraft-web-ipad/fonts/manifest.txt
+          fi
           cp packaging/web/_headers packaging/web/.htaccess dist/release/stage/photocraft-web-ipad/
           (cd dist/release/stage && zip -qr9 ../photocraft-web-ipad.zip photocraft-web-ipad)
           ls -lh dist/web/*.wasm dist/release/photocraft-web-ipad.zip

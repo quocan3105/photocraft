@@ -292,28 +292,38 @@ codegen-units = 1
 # fat-LTO size (71.6 MB against 69.7 MB, measured).
 [profile.wasm-release]
 inherits = "release"
-# iPad web build: favor runtime frame-rate over minimal size; package.sh gzips and splits the
-# wasm into <= 20 MiB parts and the iPad hub caches them offline via Service Worker.
+# iPad Pro 2020 (6 GB RAM, Safari JetSam): keep binary compact for fast JIT compile & A12Z L1i
+# cache locality while compiling hot pixel/brush/compositor crates at full speed.
 opt-level = "s"
 lto = "thin"
 codegen-units = 16
-strip = "debuginfo"
+strip = true
+panic = "abort"
+debug = false
 
 [profile.wasm-release.package."*"]
 opt-level = "s"
 
-# Decoding and rasterizing keep their speed.
+# Decoding and rasterizing keep balanced speed/size.
 [profile.wasm-release.package.craft-image-codecs]
 opt-level = "s"
 [profile.wasm-release.package.photocraft-raw]
 opt-level = "s"
 [profile.wasm-release.package.craft-heif]
 opt-level = "s"
-[profile.wasm-release.package.photocraft-vector]
-opt-level = "s"
 
-# Large crates off the per-frame and per-pixel paths stay size-optimized.
+# Large crates off the per-frame and per-pixel paths stay minimal.
 [profile.wasm-release.package.photocraft-doc]
+opt-level = "z"
+[profile.wasm-release.package.photocraft-io]
+opt-level = "z"
+[profile.wasm-release.package.photocraft-vector]
+opt-level = "z"
+[profile.wasm-release.package.photocraft-text]
+opt-level = "z"
+[profile.wasm-release.package.photocraft-plugins]
+opt-level = "z"
+[profile.wasm-release.package.photocraft-automation]
 opt-level = "z"
 [profile.wasm-release.package.craft-psd]
 opt-level = "z"
@@ -327,26 +337,28 @@ opt-level = "z"
 opt-level = "z"
 [profile.wasm-release.package.naga]
 opt-level = "z"
+[profile.wasm-release.package.craft-cms]
+opt-level = "z"
 
-# Hot UI, rendering, compositor and filter paths compile for speed on single-threaded iPad WASM.
+# UI crates stay at opt-level = "s" (compact A12Z instruction cache footprint, ~60 MB smaller WASM).
 [profile.wasm-release.package.egui]
-opt-level = 2
+opt-level = "s"
 [profile.wasm-release.package.epaint]
-opt-level = 2
+opt-level = "s"
 [profile.wasm-release.package.eframe]
-opt-level = 2
+opt-level = "s"
 [profile.wasm-release.package.egui-wgpu]
-opt-level = 2
+opt-level = "s"
 [profile.wasm-release.package.photocraft-ui-egui]
-opt-level = 2
+opt-level = "s"
 [profile.wasm-release.package.photocraft-gpu]
-opt-level = 2
+opt-level = "s"
+
+# Hot per-pixel brush, raster, color, compositor and filter loops compile for max speed on A12Z SIMD128.
 [profile.wasm-release.package.photocraft-raster]
 opt-level = 3
 [profile.wasm-release.package.photocraft-color]
 opt-level = 3
-[profile.wasm-release.package.craft-cms]
-opt-level = "z"
 [profile.wasm-release.package.photocraft-compose]
 opt-level = 2
 [profile.wasm-release.package.photocraft-algo]

@@ -84,10 +84,15 @@ pub fn use_adapter_limits_with(setup: &mut egui_wgpu::WgpuSetup, on_adapter: imp
 /// alone, or it measures a device the app never creates. (`bevel_bench`, `fx_bench` and
 /// `interactive_bench` still call [`device_limits`] directly and so report no GPU time.)
 pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+    #[cfg(target_arch = "wasm32")]
+    let memory_hints = wgpu::MemoryHints::MemoryUsage;
+    #[cfg(not(target_arch = "wasm32"))]
+    let memory_hints = wgpu::MemoryHints::default();
     wgpu::DeviceDescriptor {
         label: Some("photocraft wgpu device"),
         required_limits: device_limits(adapter),
         required_features: timing_features(adapter),
+        memory_hints,
         ..Default::default()
     }
 }
