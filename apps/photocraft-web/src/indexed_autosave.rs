@@ -24,8 +24,8 @@ pub(crate) struct SavedSummary {
 pub(crate) struct AutosaveSchedule {
     last_observed_key: Option<(u64, u64)>,
     last_saved_key: Option<(u64, u64)>,
+    first_dirty_ms: f64,
     last_edit_ms: f64,
-    last_save_ms: f64,
     in_flight: bool,
 }
 
@@ -37,25 +37,28 @@ impl AutosaveSchedule {
             return false;
         }
         let Some(key) = key else { return false };
+        if self.last_saved_key == Some(key) {
+            return false;
+        }
         if self.last_observed_key != Some(key) {
             self.last_observed_key = Some(key);
             self.last_edit_ms = now_ms;
         }
-        if self.last_saved_key == Some(key) {
-            return false;
+        if self.first_dirty_ms == 0.0 {
+            self.first_dirty_ms = now_ms;
         }
         if force_now {
             return true;
         }
         let since_edit = now_ms - self.last_edit_ms;
-        let since_save = if self.last_save_ms > 0.0 { now_ms - self.last_save_ms } else { FORCE_SAVE_MS };
-        since_edit >= DEBOUNCE_MS || since_save >= FORCE_SAVE_MS
+        let since_dirty = now_ms - self.first_dirty_ms;
+        since_edit >= DEBOUNCE_MS || since_dirty >= FORCE_SAVE_MS
     }
 
-    pub(crate) fn begin(&mut self, key: (u64, u64), now_ms: f64) {
+    pub(crate) fn begin(&mut self, key: (u64, u64), _now_ms: f64) {
         self.in_flight = true;
         self.last_saved_key = Some(key);
-        self.last_save_ms = now_ms;
+        self.first_dirty_ms = 0.0;
     }
 
     pub(crate) fn finish(&mut self, ok: bool) {
@@ -68,8 +71,8 @@ impl AutosaveSchedule {
     pub(crate) fn reset(&mut self) {
         self.last_observed_key = None;
         self.last_saved_key = None;
+        self.first_dirty_ms = 0.0;
         self.last_edit_ms = 0.0;
-        self.last_save_ms = 0.0;
     }
 }
 
@@ -262,10 +265,11 @@ mod tests {
         s.finish(true);
         // Same revision already saved: no duplicate save even on force.
         assert!(!s.poll(Some((1, 1)), true, 100.0 + DEBOUNCE_MS + 500.0, true));
-        // Continuous edits trigger forced save once FORCE_SAVE_MS elapses.
-        let t_base = 100.0 + DEBOUNCE_MS;
-        assert!(!s.poll(Some((1, 2)), true, t_base + 1_000.0, false));
-        assert!(s.poll(Some((1, 3)), true, t_base + FORCE_SAVE_MS, false));
+        // Continuous edits trigger forced save once FORCE_SAVE_MS elapses since the burst began.
+        let t_dirty = 100.0 + DEBOUNCE_MS + 1_000.0;
+        assert!(!s.poll(Some((1, 2)), true, t_dirty, false));
+        assert!(!s.poll(Some((1, 3)), true, t_dirty + FORCE_SAVE_MS - 1.0, false));
+        assert!(s.poll(Some((1, 4)), true, t_dirty + FORCE_SAVE_MS, false));
     }
 
     #[test]
